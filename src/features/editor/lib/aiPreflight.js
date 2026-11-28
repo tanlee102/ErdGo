@@ -87,7 +87,12 @@ export function preflightAiResult({ result, tabWorkspace, sqlInput }) {
     return { ok: true, review, candidateTabs };
 }
 
-export function buildAiRepairInstruction(reason) {
-    const safeReason = typeof reason === 'string' ? reason.slice(0, 700) : 'The previous response was not safe to apply.';
-    return `[AUTOMATIC VALIDATION FAILED]\n${safeReason}\n\nReturn one corrected response for the same request. Keep the requested scope, use the supplied tab workspace exactly, and return only a complete, closed <tab_changes> block plus a short explanation.`;
+export function buildAiRepairInstruction(reason, { hasTabWorkspace = true } = {}) {
+    const prefix = '[AUTOMATIC VALIDATION FAILED]\n';
+    const suffix = hasTabWorkspace
+        ? '\n\nReturn one corrected response for the same request. Keep the requested scope, use the supplied tab workspace exactly, and return only a complete, closed <tab_changes> block plus a short explanation.'
+        : '\n\nReturn one corrected response for the same request. Keep the requested scope and return only a complete, closed <diffs> block plus a short explanation.';
+    // Keep the repair prompt compact, including its instructions.
+    const safeReason = typeof reason === 'string' ? reason : 'The previous response was not safe to apply.';
+    return `${prefix}${safeReason.slice(0, 700 - prefix.length - suffix.length)}${suffix}`;
 }

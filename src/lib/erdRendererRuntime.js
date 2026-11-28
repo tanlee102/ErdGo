@@ -54,6 +54,12 @@
  *      tableGroupsEnabled: boolean — opt-in SQL presentation frames; false
  *                                    preserves other renderer consumers.
  *      onTableGroupEdit: (id) => void
+ *      stickyNotesEnabled: boolean — opt-in visual notes for the SQL canvas.
+ *      alignmentGuidesEnabled: boolean — opt-in transient table edge/center alignment.
+ *      stickyNotesEditable: boolean — preview canvases display existing notes.
+ *      onStickyNotesChange: (notes, group) => boolean|void
+ *                                  — optional owner guard/history bridge;
+ *                                    false revokes a stale mutation.
  *                                  — opens React's group editor on header click;
  *                                    omitting it keeps frame gestures read-only.
  *      onContextChange: (context) => void
@@ -61,6 +67,8 @@
  *                                    persistent state (colors, positions,
  *                                    zoom, layout, hidden columns, …).
  *                                    Parent persists this for re-hydration.
+ *      tableActionsEnabled: boolean — SQL/DB combine appearance with header
+ *                                    shortcuts in a selection-enabled toolbar entry.
  *      isCurrentRender: () => boolean — rejects superseded async layouts
  *      onFirstPaint:    () => void — called once after the first nonzero frame
  *      initialContext:  object|null
@@ -73,7 +81,9 @@
  *                                    schema-aware, relationship-safe colors
  *                                    until the user manually picks a color.
  *    }
- *    Returned API includes exportPng, setMinimapVisible and setTableGroups.
+ *    Returned API includes exportPng, setMinimapVisible, setTableGroups, addStickyNote,
+ *    selectTable(name|null), focusTable(name, { maxCssZoom }?), and dispose()
+ *    for standalone canvas owners. Selection never changes the camera.
  *    Group updates retain the current layout and camera and reject stale runs.
  *
  *  ARCHITECTURE — file organisation (sections in source order)
@@ -169,7 +179,11 @@ function drawRoundRect(ctx, x, y, w, h, r) {
 }
 
 import { getErdExportBounds } from './erd-renderer/exportGeometry.js';
+import { bindPointerHoldRepeat } from './pointerHoldRepeat.js';
+import { formatMessage } from '../utils/formatMessage.js';
 import { syncCanvasSize } from './erd-renderer/canvasSize.js';
+import { drawCanvasGrid, normalizeCanvasGridStyle, createTableAlignmentIndex, alignCanvasTable, drawTableAlignmentGuides } from './erd-renderer/canvasGuides.js';
+import { createTableActionControls, createTableAppearanceNavigation } from './erd-renderer/tableActionControls.js';
 
 // Color palette for tables
 import {
@@ -178,6 +192,7 @@ import {
     getInferredRelationVisual,
     getPrimaryCanvasColor,
     getTableConnectorColor,
+    getTableCustomColorValue,
     getTableHeaderFillStyle,
     getTableRelationshipFieldFillColor,
     getTableRowHoverOutlineColor,
@@ -287,6 +302,11 @@ import { findConnectorDropField } from './erd-renderer/endpointReconnect.js';
 import { getTableGroupFrames } from './erd-renderer/tableGroups.js';
 import { drawTableGroupFrames } from './erd-renderer/tableGroupCanvas.js';
 import { createTableGroupInteraction } from './erd-renderer/tableGroupInteraction.js';
+import { drawStickyNotes } from './erd-renderer/stickyNotes.js';
+import { createCanvasMouseDrag } from './erd-renderer/canvasMouseDrag.js';
+import { createStickyNotesLayer } from './erd-renderer/stickyNotesLayer.js';
+import { createTableNavigatorIndex, searchTableNavigator, NAVIGATOR_TABLE_BATCH, NAVIGATOR_COLUMN_BATCH } from './erd-renderer/tableNavigator.js';
+import { getTableNavigatorState, renderTableNavigatorView } from './erd-renderer/tableNavigatorView.js';
 
 export {
     composeCanvasAlpha,
@@ -299,7 +319,7 @@ export {
     measureConstraintPillText,
 } from './erd-renderer/constraintPills.js';
 
-export default async function runErdScript(schema, { darkMode = false, fullConnect = false, inferredRelations = [], onTableDelete = null, onCanvasSchemaEdit = null, getCanvasColumnOptions = null, sqlDialect = 'auto', onJumpToTable = null, onRelationshipReconnect = null, onRelationshipReconnectTargets = null, onContextChange = null, isCurrentRender = () => true, onFirstPaint = null, tableOwners = {}, showTableOwnerLabels = false, headerActionsAlwaysVisible = true, tableGroupsEnabled = false, onTableGroupEdit = null, initialContext = null, maxFitZoom = 2.0, autoColor = false } = {}) {
+export default async function runErdScript(schema, { darkMode = false, fullConnect = false, inferredRelations = [], onTableDelete = null, onCanvasSchemaEdit = null, getCanvasColumnOptions = null, getCanvasRelationshipTargets = null, sqlDialect = 'auto', onJumpToTable = null, onRelationshipReconnect = null, onRelationshipReconnectTargets = null, onContextChange = null, isCurrentRender = () => true, onFirstPaint = null, tableOwners = {}, showTableOwnerLabels = false, headerActionsAlwaysVisible = true, tableGroupsEnabled = false, tableActionsEnabled = false, alignmentGuidesEnabled = false, onTableGroupEdit = null, stickyNotesEnabled = false, stickyNotesEditable = true, onStickyNotesChange = null, initialContext = null, maxFitZoom = 2.0, autoColor = false } = {}) {
     // Normalize schema to prevent null access crashes
     if (!schema) schema = { enums: [], composites: [], tables: [], relations: [] };
     if (!Array.isArray(schema.tables)) schema.tables = [];
@@ -324,6 +344,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     const contextManager = new ContextManager(initialContext, onContextChange);
     const connectorGradientColorCache = new Map();
     const getGroupFrames = () => tableGroupsEnabled ? getTableGroupFrames(contextManager.tableGroups, schema.tables) : [];
+    const getStickyNotes = () => stickyNotesEnabled ? contextManager.stickyNotes : [];
 
     // Ownership stays available to the table navigator, deletion preview, and
     // jump-to-SQL action. This preference only changes what table headers draw.
@@ -344,6 +365,17 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     let draggingNode = null,
         dragOffsetX = 0,
         dragOffsetY = 0; // table drag state
+    let gridVisible = initialContext?.gridVisible === true;
+    let gridStyle = normalizeCanvasGridStyle(initialContext?.gridStyle);
+    let tableAlignmentIndex = null;
+    let tableAlignmentGuides = [];
+    let tableMouseDrag = null;
+    function clearTableDrag() {
+        tableMouseDrag?.cancel();
+        draggingNode = null;
+        tableAlignmentGuides = [];
+        tableAlignmentIndex = null;
+    }
     let panning = false,
         panStartX = 0,
         panStartY = 0,
@@ -372,6 +404,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     const SELECTED_CONNECTOR_WIDTH = CONNECTOR_LINE_WIDTH * 1.12;
     const SELECTED_HOVERED_CONNECTOR_WIDTH = CONNECTOR_LINE_WIDTH * 1.18;
     let hoveredRow = { table: null, rowIdx: null }; // State tracking which row is hovered
+    // Search reveals a compact-hidden column without rewriting the saved view preference.
+    let locatedColumn = null;
     let currentLayoutMode = normalizeLayoutMode(contextManager.layoutMode);
 
     const inferredRelationshipFieldKeys = new Set();
@@ -383,20 +417,20 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     // ════════════════════════════════════════════════════════════════════
     //  SECTION 1B — Compact mode (hide unreferenced columns)
     // ════════════════════════════════════════════════════════════════════
-    //  Compact mode = render only columns that are part of a relation
-    //  (PK or FK) plus any columns the user has explicitly pinned. Useful
-    //  for huge schemas where most columns are noise.
-    //
-    //  State: `contextManager.compactMode: boolean` and
-    //         `contextManager.pinnedColumns: Set<"table.col">`.
-    //  Backward-compat: older saved contexts may not have these fields —
-    //  helpers below default to "show everything" when state is missing.
+    //  Compact cards keep PK/FK fields and visible inferred endpoints.
+    //  `tableCompactModes[tableName]` owns the saved preference; a missing
+    //  entry shows all fields. Navigator field reveal is a local exception:
+    //  the eye icon and its toggle follow the currently displayed mode.
     // ════════════════════════════════════════════════════════════════════
+
+    function isTableCompact(tbl) {
+        return contextManager.getTableCompactMode(tbl.name)
+            && !(locatedColumn?.tableName === tbl.name && selectedNode?.name === tbl.name);
+    }
 
     function getVisibleColumns(tbl) {
         if (!tbl || !tbl.columns) return [];
-        const isCompact = contextManager.getTableCompactMode(tbl.name);
-        if (!isCompact) return tbl.columns;
+        if (!isTableCompact(tbl)) return tbl.columns;
         // In compact mode, keep explicit key fields plus endpoints needed by
         // visible inferred overlays. Inference never sets `fk`, so the diagram
         // does not claim that a database constraint exists when it does not.
@@ -499,7 +533,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     const colorPopup = document.getElementById('color-popup');
     const colorDotRow = document.getElementById('color-dot-row');
     const colorHexInput = document.getElementById('color-hex-input');
+    const colorCustomInput = document.getElementById('color-custom-input');
     const colorTextOptions = document.getElementById('color-text-options');
+    let tableActionControls = null;
+    let tableAppearanceNavigation = null;
     const deleteTableBtn = document.getElementById('delete-table-btn');
     const layoutModeBtn = document.getElementById('layout-mode-btn');
     const layoutModeLabel = document.getElementById('layout-mode-label');
@@ -508,18 +545,21 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     const tableNavBtn = document.getElementById('table-nav-btn');
     const tableNavPopup = document.getElementById('table-nav-popup');
     const tableNavSearch = document.getElementById('table-nav-search');
+    const tableNavClear = document.getElementById('table-nav-clear');
     const tableNavList = document.getElementById('table-nav-list');
     const clearPriorityBtn = document.getElementById('clear-priority-btn');
     const autoColorOnlyBtn = document.getElementById('auto-color-only-btn');
     const autoColorPopup = document.getElementById('auto-color-popup');
+    const zoomPercentage = document.getElementById('erd-zoom-percentage');
 
     function updateLayoutModeButton() {
         if (!layoutModeBtn) return;
         if (layoutModeLabel) {
             layoutModeLabel.textContent = getLayoutModeLabel(currentLayoutMode);
         }
-        const layoutTitle = getLayoutModeTitle(currentLayoutMode);
-        layoutModeBtn.setAttribute('aria-label', `Layout Mode: ${layoutTitle}`);
+        const layoutTitle = formatMessage(getLayoutModeTitle(currentLayoutMode));
+        const accessibleTitle = `${layoutTitle} (${getLayoutModeLabel(currentLayoutMode)})`;
+        layoutModeBtn.setAttribute('aria-label', formatMessage('Layout Mode: {value0}', { value0: accessibleTitle }));
     }
 
     function updateAutoColorButtonExpanded(isExpanded) {
@@ -644,99 +684,19 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         return getLivePriorityTableNames(schema.tables, contextManager.priorityTableNames);
     }
 
+    let tableNavigatorIndex = null;
     function renderTableNavList(filter = '') {
-        if (!tableNavList) return;
-        tableNavList.innerHTML = '';
-
-        const needle = (filter || '').trim().toLowerCase();
-        // Defensive: skip relations that lost a side (validator drops these,
-        // but the toolbar can be invoked between parse stages).
-        const relationCountByTable = {};
-        (schema.relations || []).forEach((rel) => {
-            if (!rel || !rel.from || !rel.to) return;
-            if (rel.from.table) relationCountByTable[rel.from.table] = (relationCountByTable[rel.from.table] || 0) + 1;
-            if (rel.to.table) relationCountByTable[rel.to.table] = (relationCountByTable[rel.to.table] || 0) + 1;
+        if (!tableNavList || !isCurrentRender()) return;
+        // Schema metadata is stable for this renderer. Build lazily once, not
+        // on every input event; group names and colors stay live presentation.
+        tableNavigatorIndex ||= createTableNavigatorIndex(schema, tableOwners);
+        renderTableNavigatorView({ list: tableNavList,
+            results: searchTableNavigator(tableNavigatorIndex, filter, contextManager.tableGroups),
+            total: tableNavigatorIndex.length, query: filter, selectedName: selectedNode?.name,
+            getColor: name => getPrimaryCanvasColor(resolveTableHeaderColor(contextManager.getTableColor(name) || theme.headerBg, theme.headerBg)),
+            translate: formatMessage,
         });
-
-        const tableItems = (schema.tables || [])
-            .filter((tbl) => tbl && tbl.name)
-            .filter((tbl) => !needle || tbl.name.toLowerCase().includes(needle))
-            .sort((a, b) => String(a.name).localeCompare(String(b.name)));
-
-        // Update count badge
-        const countEl = document.getElementById('table-nav-count');
-        if (countEl) {
-            const total = (schema.tables || []).length;
-            countEl.textContent = needle && tableItems.length !== total ? `${tableItems.length}/${total}` : `${total}`;
-        }
-
-        if (tableItems.length === 0) {
-            const emptyEl = document.createElement('div');
-            emptyEl.className = 'table-nav-empty';
-            emptyEl.textContent = needle ? 'No matching tables' : 'No tables found';
-            tableNavList.appendChild(emptyEl);
-            return;
-        }
-
-        tableItems.forEach((tbl, idx) => {
-            const itemEl = document.createElement('div');
-            itemEl.className = 'table-nav-item' + (selectedNode && selectedNode.name === tbl.name ? ' active' : '');
-            itemEl.setAttribute('role', 'button');
-            itemEl.setAttribute('tabindex', '0');
-            itemEl.dataset.tableName = tbl.name;
-            itemEl.style.animationDelay = `${Math.min(idx * 20, 300)}ms`;
-
-            // Table icon
-            const iconWrap = document.createElement('div');
-            iconWrap.className = 'table-nav-item-icon';
-            iconWrap.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="3" x2="9" y2="21"/></svg>';
-
-            // Content wrapper
-            const contentEl = document.createElement('div');
-            contentEl.className = 'table-nav-item-content';
-
-            const nameEl = document.createElement('div');
-            nameEl.className = 'table-nav-name';
-            nameEl.textContent = tbl.name;
-
-            const metaEl = document.createElement('div');
-            metaEl.className = 'table-nav-meta';
-            const columnCount = Array.isArray(tbl.columns) ? tbl.columns.length : 0;
-            const relationCount = relationCountByTable[tbl.name] || 0;
-
-            const colTag = document.createElement('span');
-            colTag.className = 'table-nav-meta-tag';
-            colTag.textContent = `${columnCount} col${columnCount === 1 ? '' : 's'}`;
-
-            const relTag = document.createElement('span');
-            relTag.className = 'table-nav-meta-tag';
-            relTag.textContent = `${relationCount} rel${relationCount === 1 ? '' : 's'}`;
-
-            metaEl.appendChild(colTag);
-            metaEl.appendChild(relTag);
-            const owner = tableOwners?.[tbl.name];
-            if (owner?.title) {
-                // Ownership comes from SQL tabs, not the parsed schema. It makes
-                // the navigator explain where a table definition will be edited.
-                const ownerTag = document.createElement('span');
-                ownerTag.className = 'table-nav-meta-tag';
-                ownerTag.textContent = `Tab: ${owner.title}`;
-                ownerTag.title = `SQL tab: ${owner.title}, line ${owner.line}`;
-                metaEl.appendChild(ownerTag);
-            }
-            contentEl.appendChild(nameEl);
-            contentEl.appendChild(metaEl);
-
-            // Arrow
-            const arrowEl = document.createElement('div');
-            arrowEl.className = 'table-nav-item-arrow';
-            arrowEl.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
-
-            itemEl.appendChild(iconWrap);
-            itemEl.appendChild(contentEl);
-            itemEl.appendChild(arrowEl);
-            tableNavList.appendChild(itemEl);
-        });
+        if (tableNavClear) tableNavClear.hidden = !filter;
     }
 
     function showTableNavPopup() {
@@ -759,7 +719,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         });
         contextManager.clearAllTableHeaderTextModes();
         if (selectedNode && colorHexInput) {
-            colorHexInput.value = theme.headerBg.replace('#', '');
+            updateColorInputs(theme.headerBg);
         }
         scheduleDraw();
     }
@@ -770,7 +730,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
 
         if (selectedNode && colorHexInput) {
             const selectedColor = contextManager.getTableColor(selectedNode.name) || theme.headerBg;
-            colorHexInput.value = parseGradientColor(selectedColor) ? '' : selectedColor.replace('#', '');
+            updateColorInputs(selectedColor);
         }
         scheduleDraw();
     }
@@ -833,13 +793,18 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         }, 200);
     }
 
-    // Show/hide color picker button and delete table button
+    // SQL/DB keep their selected-table entry discoverable before selection.
+    // Legacy renderer consumers retain the original selection-only picker.
     function updateButtonsVisibility() {
         const showButtons = selectedNode !== null;
-        if (colorControlPopover) colorControlPopover.style.display = showButtons ? 'block' : 'none';
-        colorBtn.style.display = showButtons ? 'flex' : 'none';
+        if (colorControlPopover) colorControlPopover.style.display = tableActionsEnabled || showButtons ? 'block' : 'none';
+        colorBtn.style.display = tableActionsEnabled || showButtons ? 'flex' : 'none';
+        colorBtn.disabled = tableActionsEnabled && !showButtons;
+        colorBtn.classList.toggle('active', tableActionsEnabled && showButtons);
+        if (tableActionsEnabled) colorBtn.setAttribute('data-erd-help', formatMessage(showButtons ? 'Table actions' : 'Select a table to use its actions'));
         deleteTableBtn.style.display = showButtons ? 'flex' : 'none';
         if (!showButtons && colorPopup?.style.display === 'flex') hideColorPopup();
+        tableActionControls?.sync(selectedNode);
         if (clearPriorityBtn) {
             clearPriorityBtn.style.display = getVisiblePriorityTableNames().length > 0 ? 'flex' : 'none';
         }
@@ -862,14 +827,18 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         const maxSolidCols = 6;
         const maxGradientCols = 6;
 
-        const maxPopupWidth = Math.max(170, Math.min(280, window.innerWidth - 96));
+        const combinedActions = tableActionsEnabled && colorPopup.classList.contains('color-popup--table-actions');
+        const panelWidth = colorBtn?.closest('.erd-panel')?.getBoundingClientRect().width || window.innerWidth;
+        const maxPopupWidth = combinedActions
+            ? Math.max(120, Math.min(280, window.innerWidth - 16, panelWidth - 16))
+            : Math.max(170, Math.min(280, window.innerWidth - 96));
         const maxColsByWidth = Math.max(3, Math.floor((maxPopupWidth - popupPadX * 2 + dotGap) / (dotSize + dotGap)));
         const solidCols = Math.max(1, Math.min(maxSolidCols, solidCount, maxColsByWidth));
         const gradientCols = Math.max(1, Math.min(maxGradientCols, gradientCount, maxColsByWidth));
 
         const solidWidth = solidCols * dotSize + Math.max(0, solidCols - 1) * dotGap;
-        const gradientWidth = gradientCols * dotSize + Math.max(0, gradientCols - 1) * dotGap;
-        const contentWidth = Math.max(solidWidth, gradientWidth);
+        const gradientWidth = gradientCount ? gradientCols * dotSize + Math.max(0, gradientCols - 1) * dotGap : 0;
+        const contentWidth = Math.max(solidWidth, gradientWidth, combinedActions && colorPopup.dataset.appearanceView === 'main' ? Math.min(212, maxPopupWidth - 26) : 0);
 
         colorPopup.style.setProperty('--color-dot-size', `${dotSize}px`);
         colorPopup.style.setProperty('--color-dot-gap', `${dotGap}px`);
@@ -881,6 +850,19 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     let colorPopupTargetTableName = null;
     let colorPopupAnchorSource = 'toolbar';
     let colorPopupFocusTimer = null;
+    let nativeColorTargetTableName = null;
+
+    function updateColorInputs(color) {
+        colorHexInput.value = parseGradientColor(color) ? '' : color.replace('#', '');
+        if (colorCustomInput) colorCustomInput.value = getTableCustomColorValue(color, theme.headerBg);
+        const preview = colorPopup?.querySelector('[data-table-fill-preview]');
+        if (preview) preview.style.background = parseGradientColor(color) ? getCanvasColorCss(color) : getTableCustomColorValue(color, theme.headerBg);
+        colorDotRow.querySelectorAll('.color-dot').forEach((dot) => {
+            const selected = dot.dataset.tableColor?.toLowerCase() === color.toLowerCase();
+            dot.classList.toggle('selected', selected);
+            dot.setAttribute('aria-pressed', selected ? 'true' : 'false');
+        });
+    }
 
     function getColorPopupTargetNode() {
         const targetName = colorPopupTargetTableName || selectedNode?.name;
@@ -898,6 +880,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
 
     function updateColorTextModeButtons(tableName) {
         const currentMode = contextManager.getTableHeaderTextMode(tableName);
+        const preview = colorPopup?.querySelector('[data-table-header-text-preview]');
+        if (preview) preview.textContent = formatMessage(currentMode === 'white' ? 'White' : currentMode === 'black' ? 'Black' : 'Auto');
         getColorTextModeButtons().forEach((button) => {
             button.setAttribute('aria-pressed', button.dataset.tableTextColor === currentMode ? 'true' : 'false');
         });
@@ -982,7 +966,14 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         const targetTable = targetNode || selectedNode;
         if (!targetTable) return;
         colorPopupTargetTableName = targetTable.name;
+        nativeColorTargetTableName = null;
         colorPopupAnchorSource = options.source === 'table-header' ? 'table-header' : 'toolbar';
+        const showTableActions = tableActionsEnabled && colorPopupAnchorSource === 'toolbar';
+        colorPopup.querySelector('.erd-table-actions')?.toggleAttribute('hidden', !showTableActions);
+        colorPopup.querySelector('.erd-table-actions-footer')?.toggleAttribute('hidden', !showTableActions);
+        colorPopup.classList.toggle('color-popup--table-actions', showTableActions);
+        colorPopup.setAttribute('aria-label', formatMessage(showTableActions ? 'Table actions' : 'Table appearance'));
+        tableAppearanceNavigation?.reset();
         // Render colors according to palette and auto-arrange in a responsive grid
         colorDotRow.innerHTML = '';
         const currentColor = contextManager.getTableColor(targetTable.name) || theme.headerBg;
@@ -993,8 +984,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             dot.type = 'button';
             dot.className = 'color-dot' + (currentColor.toLowerCase() === swatch.value.toLowerCase() ? ' selected' : '') + (swatch.type === 'gradient' ? ' color-dot--gradient' : '');
             dot.style.background = getCanvasColorCss(swatch.value);
-            dot.title = swatch.title;
-            dot.setAttribute('aria-label', `Use ${swatch.title} table color`);
+            const swatchTitle = formatMessage(swatch.title);
+            dot.title = swatchTitle;
+            dot.dataset.tableColor = swatch.value;
+            dot.setAttribute('aria-label', `Use ${swatchTitle} table color`);
             dot.setAttribute('aria-pressed', currentColor.toLowerCase() === swatch.value.toLowerCase() ? 'true' : 'false');
             dot.onclick = (e) => {
                 e.stopPropagation();
@@ -1002,7 +995,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
                 if (!colorTarget) return;
                 // Update color in context
                 contextManager.setTableColor(colorTarget.name, swatch.value);
-                colorHexInput.value = swatch.type === 'gradient' ? '' : swatch.value.replace('#', '');
+                updateColorInputs(swatch.value);
                 scheduleDraw();
                 hideColorPopup(true);
             };
@@ -1015,7 +1008,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
 
             const label = document.createElement('div');
             label.className = 'color-swatch-section-label';
-            label.textContent = title;
+            // This helper receives authored palette section names, never table data.
+            label.textContent = formatMessage(title);
 
             const grid = document.createElement('div');
             grid.className = `color-swatch-grid ${gridClassName}`;
@@ -1026,16 +1020,17 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             colorDotRow.appendChild(section);
         };
 
+        const TABLE_COLOR_SECTION_LABELS = { solid: 'Solid', gradient: 'Gradient' };
         appendSwatchSection(
-            'Solid',
+            TABLE_COLOR_SECTION_LABELS.solid,
             colorSwatchGroups.solid,
             'color-swatch-grid--solid',
         );
-        appendSwatchSection('Gradient', colorSwatchGroups.gradient, 'color-swatch-grid--gradient');
+        appendSwatchSection(TABLE_COLOR_SECTION_LABELS.gradient, colorSwatchGroups.gradient, 'color-swatch-grid--gradient');
 
-        // Set input hex theo context
-        colorHexInput.value = parseGradientColor(currentColor) ? '' : currentColor.replace('#', '');
+        updateColorInputs(currentColor);
         updateColorTextModeButtons(targetTable.name);
+        tableActionControls?.sync(targetTable);
         updateColorPopupLayout();
         resetColorPopupPosition();
         colorPopup.style.visibility = 'hidden';
@@ -1046,6 +1041,15 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         colorPopup.style.visibility = '';
         const focusTargetTableName = targetTable.name;
         clearTimeout(colorPopupFocusTimer);
+        // Toolbar clicks follow native button focus, so keyboard actions can
+        // begin immediately. Canvas-header mousedown still needs deferred focus
+        // to avoid the browser's remaining pointer default stealing it back.
+        if (showTableActions && tableActionControls) {
+            colorPopupFocusTimer = null;
+            colorPopup.querySelector('.color-popup-content').scrollTop = 0;
+            tableActionControls.focus();
+            return;
+        }
         colorPopupFocusTimer = setTimeout(() => {
             if (colorPopup.style.display !== 'flex' || colorPopupTargetTableName !== focusTargetTableName) return;
             const activeModeButton = getColorTextModeButtons().find((button) => button.getAttribute('aria-pressed') === 'true');
@@ -1058,11 +1062,26 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         clearTimeout(colorPopupFocusTimer);
         colorPopupFocusTimer = null;
         colorPopupTargetTableName = null;
+        nativeColorTargetTableName = null;
         colorPopup.style.display = 'none';
         colorPopup.style.visibility = '';
         resetColorPopupPosition();
         updateColorButtonExpanded(false);
         if (restoreFocus && colorBtn) colorBtn.focus({ preventScroll: true });
+    }
+
+    function toggleTableStar(table) {
+        contextManager.togglePriorityTableName(table.name);
+        updateButtonsVisibility();
+        contextManager.flushPendingChanges();
+        scheduleDraw();
+    }
+
+    function toggleTableColumns(table) {
+        locatedColumn = null;
+        contextManager.setTableCompactMode(table.name, !isTableCompact(table));
+        contextManager.flushPendingChanges();
+        scheduleDraw();
     }
 
     updateLayoutModeButton();
@@ -1451,6 +1470,22 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     oldCanvas.parentNode.replaceChild(newCanvas, oldCanvas);
     const canvas = newCanvas;
     canvas.tabIndex = 0;
+    const clearPointerFocus = () => { delete canvas.dataset.erdPointerFocus; };
+    const focusCanvasFromPointer = () => {
+        canvas.dataset.erdPointerFocus = '';
+        canvas.focus({ preventScroll: true });
+        if (document.activeElement !== canvas) clearPointerFocus();
+    };
+    // A cloned canvas must start with fresh focus state. Native focus-visible
+    // can stay matched when a prevented pointer event keeps keyboard focus.
+    clearPointerFocus();
+    canvas.addEventListener('pointerdown', () => {
+        if (document.activeElement === canvas) canvas.dataset.erdPointerFocus = '';
+    }, true);
+    canvas.addEventListener('blur', clearPointerFocus);
+    canvas.addEventListener('keydown', event => {
+        if (!['Alt', 'Control', 'Meta', 'Shift'].includes(event.key)) clearPointerFocus();
+    });
     const ctx = canvas.getContext('2d'); // get canvas context
     const baseCanvas = canvas;
     const baseCtx = ctx;
@@ -1488,6 +1523,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     const canvasSchemaControls = createCanvasSchemaControls({
         canvas, getSelectedTable: () => selectedNode, getTables: () => schema.tables,
         getColumns: getVisibleColumns,
+        headerActionsAlwaysVisible,
         getCamera: () => { const dpr = window.devicePixelRatio || 1; return { zoom: contextManager.zoom / dpr, offsetX: contextManager.offsetX / dpr, offsetY: contextManager.offsetY / dpr }; },
         hitField: (clientX, clientY) => {
             const rect = canvas.getBoundingClientRect();
@@ -1496,6 +1532,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             return findConnectorDropField(schema.tables, x, y, { getColumns: getVisibleColumns });
         },
         onEdit: onCanvasSchemaEdit, dialect: sqlDialect,
+        getRelationshipTargets: getCanvasRelationshipTargets,
         getColumnOptions: getCanvasColumnOptions || ((table) => schema.tables.find((model) => model.name === table.name)?.options || {}),
         getConnectorSideCounts: (tableName) => {
             // Routed paths include Auto/manual sides and dragged geometry.
@@ -1902,7 +1939,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         const iconLayout = getHeaderIconLayout(tbl);
         const drawHeaderActions = shouldDrawHeaderActions(tbl);
         // Draw compact mode toggle icon in the rightmost header slot.
-        const isCompact = contextManager.getTableCompactMode(tbl.name);
+        const isCompact = isTableCompact(tbl);
         const iconPath = isCompact ? eyeOffIconPath : eyeIconPath;
 
         if (drawHeaderActions) {
@@ -2000,7 +2037,6 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     const eyeOffIconPath = new Path2D(
         'M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z',
     );
-    // Jump-to-code icon (code brackets: </>)
     const jumpToCodeIconPath = new Path2D('M7.5 6L2.5 12L7.5 18M16.5 6L21.5 12L16.5 18M14 4L10 20');
     const priorityIconPath = new Path2D('M12 3L14.65 8.38L20.6 9.24L16.3 13.43L17.31 19.36L12 16.57L6.69 19.36L7.7 13.43L3.4 9.24L9.35 8.38L12 3Z');
     const colorDropIconPath = new Path2D('M419.1,337.45a3.94,3.94,0,0,0-6.1,0c-10.5,12.4-45,46.55-45,77.66,0,27,21.5,48.89,48,48.89h0c26.5,0,48-22,48-48.89C464,384,429.7,349.85,419.1,337.45Z');
@@ -2314,7 +2350,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         };
         visibleCols.forEach((col, i) => {
             const y = tbl.y - tbl.height / 2 + NODE_H + (i + 0.5) * ROW_H;
-            const isSelectedRelationField = isSelectedRelationshipField(tbl.name, col.name);
+            const isSelectedRelationField = isSelectedRelationshipField(tbl.name, col.name)
+                || selectedNode?.name === tbl.name && locatedColumn?.tableName === tbl.name && locatedColumn.columnName === col.name;
             // Highlight if hovering this row
             let highlightGray = false;
             // Only highlight gray if hovering this row AND it is a PK, FK, enum, or extras row
@@ -3058,22 +3095,65 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     let disposed = false;
     let canvasResizeObserver = null;
     let ownedDocMouseDownHandler = null;
+    let zoomHoldCleanup = () => {};
     let tableGroupInteraction = null;
+    let stickyNotesLayer = null;
+    const stopTableDragOnBlur = () => {
+        if (!draggingNode || disposed) return;
+        clearTableDrag();
+        canvas.style.cursor = 'default';
+        requestRedraw();
+    };
     window._erdStopPrev = () => {
         if (disposed) return;
         canvasResizeObserver?.disconnect();
         window.removeEventListener('resize', handleResize);
         window.removeEventListener('erd-force-fit', handleForceFit);
+        window.removeEventListener('blur', stopTableDragOnBlur);
         if (ownedDocMouseDownHandler) document.removeEventListener('mousedown', ownedDocMouseDownHandler);
         if (window._erdResizeHandler === handleResize) window._erdResizeHandler = null;
         if (window._erdForceFitHandler === handleForceFit) window._erdForceFitHandler = null;
         if (window._erdDocMouseDownHandler === ownedDocMouseDownHandler) window._erdDocMouseDownHandler = null;
         if (window._erdStopPrev === disposeRenderer) window._erdStopPrev = null;
+        zoomHoldCleanup();
+        tableMouseDrag?.dispose();
         canvasSchemaControls.dispose();
         tableGroupInteraction?.dispose();
+        stickyNotesLayer?.dispose();
+        tableActionControls?.dispose();
+        tableAppearanceNavigation?.dispose();
+        clearTimeout(colorPopupFocusTimer);
+        if (colorPopup?.style.display === 'flex') hideColorPopup();
+        if (tableActionsEnabled) colorBtn.disabled = true;
         disposed = true;
     };
     const disposeRenderer = window._erdStopPrev;
+
+    // Bind only after layout accepts this renderer and its disposal lifetime
+    // exists. Superseded startup runs must never leave toolbar listeners behind.
+    if (tableActionsEnabled) tableActionControls = createTableActionControls({
+        root: colorPopup?.querySelector('.erd-table-actions'), getTarget: getColorPopupTargetNode,
+        isActive: () => !disposed && isCurrentRender() && canvas.isConnected,
+        isStarred: table => getVisiblePriorityTableNames().includes(table.name), isCompact: isTableCompact,
+        onFocus: table => zoomToTable(table.name, { maxCssZoom: 1.5 }),
+        onStar: toggleTableStar, onColumns: toggleTableColumns,
+        onJump: typeof onJumpToTable === 'function' ? table => onJumpToTable(table.name) : null,
+        close: hideColorPopup, t: formatMessage,
+    });
+    if (tableActionsEnabled) tableAppearanceNavigation = createTableAppearanceNavigation({
+        root: colorPopup, isToolbar: () => colorPopupAnchorSource === 'toolbar',
+        isActive: () => !disposed && isCurrentRender() && canvas.isConnected && colorPopup.style.display === 'flex',
+        t: formatMessage,
+        onChange: view => {
+            clearTimeout(colorPopupFocusTimer);
+            nativeColorTargetTableName = null;
+            updateColorPopupLayout();
+            positionColorPopupAtButton();
+            if (view === 'main') tableActionControls?.focus();
+            else colorPopup.querySelector('[data-table-appearance-view="main"]')?.focus({ preventScroll: true });
+        },
+    });
+
 
     // Store handlers for cleanup
     window._erdResizeHandler = handleResize;
@@ -3082,6 +3162,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     // Add new listeners
     window.addEventListener('resize', handleResize);
     window.addEventListener('erd-force-fit', handleForceFit);
+    window.addEventListener('blur', stopTableDragOnBlur);
     if (typeof ResizeObserver !== 'undefined') {
         canvasResizeObserver = new ResizeObserver(handleResize);
         canvasResizeObserver.observe(canvasContainer);
@@ -3110,7 +3191,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     function getViewportFit() {
         syncTableHeights();
         return calculateErdViewportFit({
-            tables: [...schema.tables, ...getGroupFrames()],
+            tables: [...schema.tables, ...getGroupFrames(), ...getStickyNotes()],
             viewportWidth: canvas.width,
             viewportHeight: canvas.height,
             maxFitZoom,
@@ -3203,7 +3284,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         //   'above'  — hovered connector + tables + tooltip (z3–z5)
         // Splitting lets us cache the parts under and over the flowing layer
         // separately, so per-frame flowing animation only blits two bitmaps.
-        const { targetCtx = baseCtx, targetCanvas = baseCanvas, zoom = contextManager.zoom, offsetX = contextManager.offsetX, offsetY = contextManager.offsetY, background = theme.background, skipFlowingConnectors = false, showConnectorEditor = true, layer = 'full' } = options;
+        const { targetCtx = baseCtx, targetCanvas = baseCanvas, zoom = contextManager.zoom, offsetX = contextManager.offsetX, offsetY = contextManager.offsetY, pixelRatio = window.devicePixelRatio || 1, background = theme.background, skipFlowingConnectors = false, showConnectorEditor = true, layer = 'full' } = options;
         const drawCtx = targetCtx;
         const drawCanvas = targetCanvas;
         const wantBelow = layer === 'full' || layer === 'below';
@@ -3223,6 +3304,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         if (wantBelow) {
             drawCtx.fillStyle = background;
             drawCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+            if (gridVisible) drawCanvasGrid(drawCtx, {
+                width: drawCanvas.width, height: drawCanvas.height, zoom, offsetX, offsetY,
+                dpr: pixelRatio, darkMode, style: gridStyle,
+            });
         }
         // 4) transform to world coordinates
         drawCtx.setTransform(zoom, 0, 0, zoom, offsetX, offsetY);
@@ -3323,6 +3408,12 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
                 drawNodeColumns(drawCtx, tbl);
             });
         });
+
+        // Live notes are accessible DOM controls; exports paint the same saved
+        // rectangles/text directly, without including editor buttons or grips.
+        if (!showConnectorEditor && stickyNotesEnabled) drawStickyNotes(drawCtx, getStickyNotes(), stickyNotesLayer?.getFontFamily());
+
+        if (showConnectorEditor && draggingNode) drawTableAlignmentGuides(drawCtx, tableAlignmentGuides, zoom, darkMode);
 
         if (showConnectorEditor && draggingConnectorEndpoint?.didMove) {
             drawEndpointReconnectPreview(drawCtx, zoom);
@@ -3460,7 +3551,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         });
         minimapModel = calculateErdMinimapModel({
             tables: schema.tables,
-            groups: getGroupFrames(),
+            groups: [...getGroupFrames(), ...getStickyNotes()],
             viewport,
             width,
             height,
@@ -3776,6 +3867,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             return;
         }
         if (canvasResizePending) applyPendingCanvasResize();
+        stickyNotesLayer?.sync();
         const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
         // A detached / collapsed container reports 0×0; skip entirely until
         // the next resize brings it back.
@@ -3784,6 +3876,16 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         if (needsRedraw && hasSize) {
             needsRedraw = false;
             renderFullScene();
+            if (zoomPercentage && isCurrentRender()) {
+                // Camera zoom is in backing-store pixels. Display CSS scale so
+                // the percentage stays correct on Retina screens and DPR changes.
+                const percent = contextManager.zoom / (window.devicePixelRatio || 1) * 100;
+                const label = `${percent >= 1 ? Math.round(percent) : Number(percent.toPrecision(2))}%`;
+                if (zoomPercentage.textContent !== label) {
+                    zoomPercentage.textContent = label;
+                    zoomPercentage.style.fontSize = label.length > 5 ? '8px' : '';
+                }
+            }
             lastFlowRenderTs = ts;
         } else if (selectedNode && visible && hasSize && !prefersReducedMotion) {
             const elapsed = lastFlowRenderTs ? ts - lastFlowRenderTs : FLOW_MIN_INTERVAL;
@@ -3818,7 +3920,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         let diagramBounds = null;
         if (options.scope === 'diagram') {
             syncTableHeights();
-            diagramBounds = getErdExportBounds(schema.tables, buildConnectorPaths(schema, safeInferredRelations), getGroupFrames());
+            diagramBounds = getErdExportBounds(schema.tables, buildConnectorPaths(schema, safeInferredRelations), [...getGroupFrames(), ...getStickyNotes()]);
             if (!diagramBounds) return null;
         }
         const baseWidth = diagramBounds?.width ?? canvas.width;
@@ -3852,6 +3954,9 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             zoom: exportZoom,
             offsetX: exportOffsetX,
             offsetY: exportOffsetY,
+            // Viewport capture scales the current physical camera; whole-diagram
+            // capture starts at one pixel per world unit, independent of the screen.
+            pixelRatio: (diagramBounds ? 1 : window.devicePixelRatio || 1) * exportScale,
             background,
             showConnectorEditor: false,
         });
@@ -3983,8 +4088,9 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     //    mousedown   →  hit-test in REVERSE table order so the topmost card
     //                   wins. A hit on a table starts a drag; a hit on
     //                   empty canvas starts a pan.
-    //    mousemove   →  during drag/pan, mutate the relevant world coords
-    //                   and call `scheduleDraw()`. Otherwise update hover
+    //    mousemove   →  table drags use frame-coalesced window capture until
+    //                   release, so DOM notes/controls cannot interrupt them.
+    //                   Canvas-local input handles pan and otherwise updates hover
     //                   state for tooltips and the connector spotlight.
     //    mouseup     →  finalise drag/pan and persist via ContextManager.
     //    wheel       →  zoom around the cursor anchor (preserves the
@@ -4007,12 +4113,52 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         };
     }
 
+    function moveTableDrag(clientX, clientY) {
+        if (!draggingNode || disposed || !isCurrentRender()) return;
+        const { x, y } = screenToWorld(clientX, clientY);
+        const aligned = alignCanvasTable(tableAlignmentIndex, draggingNode, { x: x - dragOffsetX, y: y - dragOffsetY }, contextManager.zoom / (window.devicePixelRatio || 1));
+        draggingNode.x = aligned.position.x;
+        draggingNode.y = aligned.position.y;
+        tableAlignmentGuides = aligned.guides;
+        contextManager.setTablePosition(draggingNode.name, draggingNode.x, draggingNode.y);
+        requestRedraw();
+    }
+    tableMouseDrag = createCanvasMouseDrag({
+        isActive: () => !disposed && isCurrentRender() && canvas.isConnected && Boolean(draggingNode),
+        onMove: point => moveTableDrag(point.clientX, point.clientY),
+        onEnd: () => { clearTableDrag(); contextManager.flushPendingChanges(); canvas.style.cursor = 'default'; requestRedraw(); },
+    });
+
+    if (stickyNotesEnabled) {
+        stickyNotesLayer = createStickyNotesLayer({
+            canvas, getNotes: getStickyNotes, getTables: () => schema.tables, screenToWorld,
+            getCamera: () => { const dpr = window.devicePixelRatio || 1; return { zoom: contextManager.zoom / dpr, offsetX: contextManager.offsetX / dpr, offsetY: contextManager.offsetY / dpr }; },
+            editable: stickyNotesEditable,
+            isActive: () => !disposed && isCurrentRender() && canvas.isConnected,
+            translate: formatMessage,
+            onActivate: () => { hideHeaderActionPopups(); hideConnectorSidePopup(); },
+            onCommit: (notes, group) => {
+                if (disposed || !isCurrentRender() || !stickyNotesEditable) return false;
+                if (onStickyNotesChange?.(notes, group) === false) return false;
+                const previous = getStickyNotes();
+                const geometryChanged = previous.length !== notes.length || notes.some((note, index) => ['id', 'x', 'y', 'width', 'height'].some(key => note[key] !== previous[index]?.[key]));
+                const colorChanged = notes.some((note, index) => note.color !== previous[index]?.color);
+                contextManager.setStickyNotes(notes);
+                // Typing changes only native note controls. Do not repaint or
+                // remeasure a large SQL schema for every text input event.
+                if (geometryChanged) refreshZoomLimits();
+                if (geometryChanged || colorChanged) requestRedraw();
+                return true;
+            },
+        });
+    }
+
     if (tableGroupsEnabled && typeof onTableGroupEdit === 'function') {
         tableGroupInteraction = createTableGroupInteraction({
             canvas, getFrames: getGroupFrames, getTables: () => schema.tables, screenToWorld,
             isActive: () => !disposed && isCurrentRender() && canvas.isConnected,
             onPreview: requestRedraw,
-            onCommit: positions => { contextManager.bulkSetTablePositions(positions); requestRedraw(); },
+            onCommit: positions => { contextManager.bulkSetTablePositions(positions); contextManager.flushPendingChanges(); requestRedraw(); },
             onEdit: onTableGroupEdit,
             onStart: () => { hideHeaderActionPopups(); hideConnectorSidePopup(); hoveredRow = { table: null, rowIdx: null }; hoveredConnectorIdxList = []; requestRedraw(); },
         });
@@ -4034,9 +4180,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
 
             if (isPointInHeaderIcon(x, y, iconLayout.priority, iconLayout.hitSize)) {
                 hideHeaderActionPopups();
-                contextManager.togglePriorityTableName(tbl.name);
-                updateButtonsVisibility();
-                scheduleDraw();
+                toggleTableStar(tbl);
                 return true;
             }
 
@@ -4065,10 +4209,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
 
             if (isPointInHeaderIcon(x, y, iconLayout.eye, iconLayout.hitSize)) {
                 hideHeaderActionPopups();
-                // Toggle compact mode using ContextManager for persistence
-                const currentMode = contextManager.getTableCompactMode(tbl.name);
-                contextManager.setTableCompactMode(tbl.name, !currentMode);
-                scheduleDraw();
+                toggleTableColumns(tbl);
                 return true;
             }
         }
@@ -4090,7 +4231,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
                 didMove: false,
             };
             hideConnectorSidePopup({ clearSelection: false });
-            canvas.focus({ preventScroll: true });
+            focusCanvasFromPointer();
             selectedConnectorKey = endpointHit.connector.relationKey;
             hoveredConnectorIdx = endpointHit.connectorIndex;
             hoveredConnectorPoint = { x, y };
@@ -4113,6 +4254,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             if (x >= tbl.x - tbl.width / 2 && x <= tbl.x + tbl.width / 2 && y >= tbl.y - tbl.height / 2 && y <= tbl.y + tbl.height / 2) {
                 hideConnectorSidePopup();
                 draggingNode = tbl;
+                tableAlignmentIndex = alignmentGuidesEnabled ? createTableAlignmentIndex(schema.tables, tbl) : null;
+                tableAlignmentGuides = [];
                 dragOffsetX = x - tbl.x;
                 dragOffsetY = y - tbl.y;
                 canvas.style.cursor = 'grabbing';
@@ -4121,6 +4264,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
                 hoveredConnectorPoint = null;
                 connectorTooltipCache = null;
                 contextManager.setSelectedNode(tbl.name);
+                focusCanvasFromPointer();
+                tableMouseDrag.start(e);
                 updateButtonsVisibility();
                 requestRedraw();
                 return;
@@ -4174,11 +4319,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             return;
         }
         if (draggingNode) {
-            const { x, y } = screenToWorld(e.clientX, e.clientY);
-            draggingNode.x = x - dragOffsetX;
-            draggingNode.y = y - dragOffsetY;
-            contextManager.setTablePosition(draggingNode.name, draggingNode.x, draggingNode.y);
-            requestRedraw();
+            moveTableDrag(e.clientX, e.clientY);
             return;
         } else if (panning) {
             const dpr = window.devicePixelRatio || 1;
@@ -4315,9 +4456,12 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             finishEndpointDrag();
             return;
         }
-        draggingNode = null;
+        const wasDraggingTable = Boolean(draggingNode);
+        clearTableDrag();
         panning = false;
+        contextManager.flushPendingChanges();
         canvas.style.cursor = 'default';
+        if (wasDraggingTable) requestRedraw();
         // If mouseup is not on a node, deselect
         const { x, y } = screenToWorld(e.clientX, e.clientY);
         let found = false;
@@ -4335,8 +4479,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         }
     });
     canvas.addEventListener('mouseleave', (_e) => {
+        // Leaving the bitmap for a note, toolbar or another panel is not a release.
+        if (tableMouseDrag?.active) return;
         finishEndpointDrag(true);
-        draggingNode = null;
+        clearTableDrag();
         panning = false;
         canvas.style.cursor = 'default';
         hoveredConnectorIdx = null;
@@ -4480,7 +4626,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         // A second finger can arrive after the first one started a drag. Pinch
         // owns the gesture from this point, so cancel every single-touch mode.
         finishEndpointDrag(true);
-        draggingNode = null;
+        clearTableDrag();
         panning = false;
         hideConnectorSidePopup();
         canvas.style.cursor = 'grabbing';
@@ -4515,7 +4661,7 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
                     didMove: false,
                 };
                 hideConnectorSidePopup({ clearSelection: false });
-                canvas.focus({ preventScroll: true });
+                focusCanvasFromPointer();
                 selectedConnectorKey = endpointHit.connector.relationKey;
                 hoveredConnectorIdx = endpointHit.connectorIndex;
                 hoveredConnectorPoint = { x, y };
@@ -4538,6 +4684,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
                 if (x >= tbl.x - tbl.width / 2 && x <= tbl.x + tbl.width / 2 && y >= tbl.y - tbl.height / 2 && y <= tbl.y + tbl.height / 2) {
                     hideConnectorSidePopup();
                     draggingNode = tbl;
+                    tableAlignmentIndex = alignmentGuidesEnabled ? createTableAlignmentIndex(schema.tables, tbl) : null;
+                    tableAlignmentGuides = [];
                     dragOffsetX = x - tbl.x;
                     dragOffsetY = y - tbl.y;
                     canvas.style.cursor = 'grabbing';
@@ -4612,8 +4760,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             }
             if (draggingNode) {
                 const { x, y } = getTouchPos(touch);
-                draggingNode.x = x - dragOffsetX;
-                draggingNode.y = y - dragOffsetY;
+                const aligned = alignCanvasTable(tableAlignmentIndex, draggingNode, { x: x - dragOffsetX, y: y - dragOffsetY }, contextManager.zoom / (window.devicePixelRatio || 1));
+                draggingNode.x = aligned.position.x;
+                draggingNode.y = aligned.position.y;
+                tableAlignmentGuides = aligned.guides;
                 contextManager.setTablePosition(draggingNode.name, draggingNode.x, draggingNode.y);
                 requestRedraw();
                 e.preventDefault();
@@ -4635,13 +4785,14 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         if (pinchGesture || suppressSingleTouchUntilEnd) {
             pinchGesture = null;
             draggingConnectorEndpoint = null;
-            draggingNode = null;
+            clearTableDrag();
             panning = false;
             canvas.style.cursor = 'default';
 
             // When one finger remains after a pinch, ignore it until it is
             // lifted. This prevents an abrupt pinch-to-table-drag transition.
             suppressSingleTouchUntilEnd = Boolean(e.touches && e.touches.length > 0);
+            contextManager.flushPendingChanges();
             requestRedraw();
             e.preventDefault();
             return;
@@ -4652,12 +4803,13 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             finishEndpointDrag(e.type === 'touchcancel');
             return;
         }
-        draggingNode = null;
+        clearTableDrag();
         panning = false;
         canvas.style.cursor = 'default';
         hoveredConnectorIdx = null;
         hoveredConnectorIdxList = [];
         hoveredRow = { table: null, rowIdx: null };
+        contextManager.flushPendingChanges();
         requestRedraw();
     }
     canvas.addEventListener('touchend', endTouch, { passive: false });
@@ -4692,7 +4844,8 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
 
 
     // Zoom buttons
-    document.getElementById('zoom-in').onclick = () => {
+    const zoomIn = () => {
+        if (disposed || !isCurrentRender() || !canvas.isConnected) return false;
         refreshZoomLimits();
         const { x: cx, y: cy } = getCanvasCenter();
         const rect = canvas.getBoundingClientRect();
@@ -4713,9 +4866,12 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         if (update) {
             contextManager.batchUpdate(update);
             requestRedraw();
+            return true;
         }
+        return false;
     };
-    document.getElementById('zoom-out').onclick = () => {
+    const zoomOut = () => {
+        if (disposed || !isCurrentRender() || !canvas.isConnected) return false;
         refreshZoomLimits();
         const { x: cx, y: cy } = getCanvasCenter();
         const rect = canvas.getBoundingClientRect();
@@ -4736,8 +4892,19 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         if (update) {
             contextManager.batchUpdate(update);
             requestRedraw();
+            return true;
         }
+        return false;
     };
+    const zoomInButton = document.getElementById('zoom-in');
+    const zoomOutButton = document.getElementById('zoom-out');
+    zoomInButton.onclick = zoomIn;
+    zoomOutButton.onclick = zoomOut;
+    const zoomHoldCleanups = [
+        bindPointerHoldRepeat(zoomInButton, zoomIn),
+        bindPointerHoldRepeat(zoomOutButton, zoomOut),
+    ];
+    zoomHoldCleanup = () => zoomHoldCleanups.forEach(cleanup => cleanup());
 
     // Attach event for Fit button
     document.getElementById('fit-btn').onclick = () => {
@@ -4764,9 +4931,14 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         requestRedraw();
     }
 
-    function zoomToTable(tableName) {
+    function zoomToTable(tableName, options = {}) {
         const tbl = (schema.tables || []).find((t) => t.name === tableName);
         if (!tbl) return;
+
+        selectedNode = tbl;
+        const columnIndex = typeof options.columnName === 'string' ? tbl.columns.findIndex(column => column.name === options.columnName) : -1;
+        locatedColumn = columnIndex >= 0 ? { tableName, columnName: options.columnName } : null;
+        syncTableHeights();
 
         refreshZoomLimits();
         const rect = canvas.getBoundingClientRect();
@@ -4777,12 +4949,18 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         const zoomBoost = 1.12;
         // Use CSS viewport size to avoid over-zooming on high-DPI screens.
         const targetZoomBase = Math.min(viewportCssW / Math.max(1, tbl.width + paddingX), viewportCssH / Math.max(1, tbl.height + paddingY));
-        const targetZoom = clampErdZoom(targetZoomBase * zoomBoost, { minZoom, maxZoom }) || contextManager.zoom;
+        // Standalone visual editors may center a table at a readable scale
+        // instead of magnifying a small card to fill the whole viewport.
+        const capped = Number.isFinite(options.maxCssZoom) && options.maxCssZoom > 0;
+        const proposedZoom = columnIndex >= 0 ? Math.min(1.15, viewportCssW / Math.max(1, tbl.width + 80)) * (window.devicePixelRatio || 1)
+            : capped ? Math.min(targetZoomBase * zoomBoost, options.maxCssZoom) * (window.devicePixelRatio || 1) : targetZoomBase * zoomBoost;
+        const targetZoom = clampErdZoom(proposedZoom, { minZoom, maxZoom }) || contextManager.zoom;
 
         const viewportW = canvas.width;
         const viewportH = canvas.height;
         const targetOffsetX = viewportW / 2 - tbl.x * targetZoom;
-        const targetOffsetY = viewportH / 2 - tbl.y * targetZoom;
+        const targetY = columnIndex >= 0 ? tbl.y - tbl.height / 2 + NODE_H + (columnIndex + 0.5) * ROW_H : tbl.y;
+        const targetOffsetY = viewportH / 2 - targetY * targetZoom;
 
         selectedNode = tbl;
         contextManager.batchUpdate({
@@ -4855,53 +5033,79 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         };
     }
 
+    function activateNavigatorItem(item) {
+        if (!item || !tableNavList?.contains(item) || !isCurrentRender()) return;
+        const action = item.dataset.navAction, name = item.dataset.tableName;
+        const state = getTableNavigatorState(tableNavList);
+        const revealTableIndex = action === 'tables-more' ? state.tableLimit : null;
+        const revealColumnIndex = action === 'columns-more' ? state.columnLimits.get(name) || NAVIGATOR_COLUMN_BATCH : null;
+        if (action === 'expand') state.expanded.set(name, item.getAttribute('aria-expanded') !== 'true');
+        else if (action === 'columns-more') state.columnLimits.set(name, (state.columnLimits.get(name) || NAVIGATOR_COLUMN_BATCH) + 20);
+        else if (action === 'tables-more') state.tableLimit += NAVIGATOR_TABLE_BATCH;
+        else if ((action === 'table' || action === 'column') && name) {
+            hideTableNavPopup();
+            zoomToTable(name, action === 'column' ? { columnName: item.dataset.columnName } : {});
+            // Attribute discovery stays on the diagram, including on mobile.
+            // Table actions retain the existing source/inspector handoff.
+            if (action === 'table' && typeof onJumpToTable === 'function') onJumpToTable(name);
+            else canvas.focus({ preventScroll: true });
+            return;
+        } else return;
+        renderTableNavList(tableNavSearch?.value || '');
+        positionToolbarPopup(tableNavPopup, tableNavBtn);
+        const section = [...tableNavList.querySelectorAll('.table-nav-result')].find(row => row.dataset.tableName === name);
+        const reveal = revealTableIndex !== null ? tableNavList.querySelectorAll('.table-nav-item')[revealTableIndex]
+            : revealColumnIndex !== null ? section?.querySelectorAll('.table-nav-column')[revealColumnIndex] : null;
+        if (reveal) { reveal.focus({ preventScroll: true }); reveal.scrollIntoView({ block: 'nearest' }); }
+    }
+
+    if (tableNavClear) tableNavClear.onclick = () => {
+        if (!isCurrentRender()) return;
+        tableNavSearch.value = ''; renderTableNavList('');
+        tableNavSearch.focus({ preventScroll: true });
+        positionToolbarPopup(tableNavPopup, tableNavBtn);
+    };
     if (tableNavSearch) {
         tableNavSearch.oninput = () => {
             renderTableNavList(tableNavSearch.value || '');
+            positionToolbarPopup(tableNavPopup, tableNavBtn);
         };
-        tableNavSearch.onkeydown = (e) => {
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                hideTableNavPopup();
-                tableNavBtn?.focus({ preventScroll: true });
-            }
-        };
-    }
-
-    if (tableNavPopup) {
-        tableNavPopup.onkeydown = (e) => {
-            if (e.key !== 'Escape') return;
-            e.preventDefault();
-            e.stopPropagation();
-            hideTableNavPopup();
-            tableNavBtn?.focus({ preventScroll: true });
+        tableNavSearch.onkeydown = e => {
+            if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) return;
+            const items = [...tableNavList.querySelectorAll('.table-nav-item, .table-nav-column, .table-nav-more')];
+            if (!items.length) return;
+            e.preventDefault(); e.stopPropagation();
+            if (e.key === 'Enter') {
+                const first = tableNavList.querySelector('.table-nav-result');
+                const target = first?.dataset.columnMatch === 'true' ? first.querySelector('.table-nav-column') : items[0];
+                activateNavigatorItem(target || items[0]);
+            } else (e.key === 'ArrowUp' ? items.at(-1) : items[0]).focus({ preventScroll: true });
         };
     }
-
+    if (tableNavPopup) tableNavPopup.onkeydown = e => {
+        if (e.key !== 'Escape') return;
+        e.preventDefault(); e.stopPropagation();
+        hideTableNavPopup(); tableNavBtn?.focus({ preventScroll: true });
+    };
     if (tableNavList) {
-        tableNavList.onclick = (e) => {
+        tableNavList.onclick = e => activateNavigatorItem(e.target instanceof Element ? e.target.closest('[data-nav-action]') : null);
+        tableNavList.onkeydown = e => {
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
             if (!(e.target instanceof Element)) return;
-            const itemEl = e.target.closest('.table-nav-item');
-            if (!itemEl) return;
-            const tableName = itemEl.dataset.tableName;
-            if (!tableName) return;
-            hideTableNavPopup();
-            zoomToTable(tableName);
-            if (typeof onJumpToTable === 'function') onJumpToTable(tableName);
-        };
-
-        tableNavList.onkeydown = (e) => {
-            if (e.key !== 'Enter' && e.key !== ' ') return;
-            if (!(e.target instanceof Element)) return;
-            const itemEl = e.target.closest('.table-nav-item');
-            if (!itemEl) return;
-            const tableName = itemEl.dataset.tableName;
-            if (!tableName) return;
-            e.preventDefault();
-            hideTableNavPopup();
-            zoomToTable(tableName);
-            if (typeof onJumpToTable === 'function') onJumpToTable(tableName);
+            e.preventDefault(); e.stopPropagation();
+            const row = e.target.closest('.table-nav-result');
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                const toggle = row?.querySelector('.table-nav-expand');
+                if (e.key === 'ArrowLeft' && e.target.closest('.table-nav-column')) row.querySelector('.table-nav-item')?.focus();
+                else if (toggle && (toggle.getAttribute('aria-expanded') === 'true') !== (e.key === 'ArrowRight')) activateNavigatorItem(toggle);
+                else if (e.key === 'ArrowRight') row?.querySelector('.table-nav-column')?.focus();
+                return;
+            }
+            const items = [...tableNavList.querySelectorAll('.table-nav-item, .table-nav-column, .table-nav-more')];
+            const targetIndex = items.indexOf(e.target.closest('[data-nav-action]'));
+            const index = targetIndex >= 0 ? targetIndex : items.indexOf(row?.querySelector('.table-nav-item'));
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : Math.max(0, Math.min(items.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1)));
+            items[next]?.focus();
         };
     }
 
@@ -4976,11 +5180,21 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     }
 
     // Handle delete table button
-    document.getElementById('delete-table-btn').onclick = async () => {
-        if (!selectedNode) return;
+    let deletingTable = false;
+    deleteTableBtn.onclick = async () => {
+        if (disposed || !isCurrentRender() || !selectedNode || deletingTable || deleteTableBtn.disabled) return;
 
         const tableName = selectedNode.name;
-        const deleted = typeof onTableDelete === 'function' ? await onTableDelete(tableName) : false;
+        if (tableActionsEnabled) hideColorPopup(true);
+        deletingTable = true;
+        deleteTableBtn.disabled = true;
+        let deleted;
+        try { deleted = typeof onTableDelete === 'function' ? await onTableDelete(tableName) : false; }
+        finally {
+            deletingTable = false;
+            if (!disposed && isCurrentRender()) deleteTableBtn.disabled = false;
+        }
+        if (disposed || !isCurrentRender() || selectedNode?.name !== tableName) return;
         if (!deleted) return;
 
         // Clear selection
@@ -5038,7 +5252,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
             e.stopPropagation();
             hideColorPopup(true);
         };
-        colorPopup.onfocusout = () => {
+        colorPopup.onfocusout = (event) => {
+            // Native color dialogs can temporarily move focus out of the page.
+            // Keep this target alive until the chooser commits or is cancelled.
+            if (event.target === colorCustomInput && !event.relatedTarget) return;
             setTimeout(() => {
                 if (colorPopup.style.display === 'flex' && !colorPopup.contains(document.activeElement)) hideColorPopup();
             }, 0);
@@ -5078,20 +5295,41 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         if (isValidHex(val)) {
             // Update color in context
             contextManager.setTableColor(colorTarget.name, '#' + val);
+            updateColorInputs('#' + val);
             scheduleDraw();
-            // If color matches a palette color, highlight that dot
-            colorDotRow.querySelectorAll('.color-dot').forEach((dot) => {
-                const selected = dot.title.replace('#', '').toLowerCase() === val.toLowerCase();
-                dot.classList.toggle('selected', selected);
-                dot.setAttribute('aria-pressed', selected ? 'true' : 'false');
-            });
         }
     };
 
+    if (colorCustomInput) {
+        const rememberNativeColorTarget = () => {
+            clearTimeout(colorPopupFocusTimer);
+            colorPopupFocusTimer = null;
+            nativeColorTargetTableName = colorPopupTargetTableName;
+        };
+        colorCustomInput.onfocus = rememberNativeColorTarget;
+        colorCustomInput.onclick = rememberNativeColorTarget;
+        // Commit only a confirmed native change. Preview/cancel emits no write;
+        // stale chooser completions cannot color another or closed document.
+        colorCustomInput.onchange = () => {
+            if (disposed || !isCurrentRender() || colorPopup.style.display !== 'flex'
+                || !nativeColorTargetTableName || nativeColorTargetTableName !== colorPopupTargetTableName) return;
+            const colorTarget = getColorPopupTargetNode();
+            const value = colorCustomInput.value;
+            if (!colorTarget || !isValidHex(value)) return;
+            // A redundant/cancelled chooser change must not flatten a saved
+            // gradient (or normalize a legacy color) to its opaque seed.
+            const currentColor = contextManager.getTableColor(colorTarget.name) || theme.headerBg;
+            if (getTableCustomColorValue(currentColor, theme.headerBg) === value.toLowerCase()) return;
+            contextManager.setTableColor(colorTarget.name, value);
+            updateColorInputs(value);
+            scheduleDraw();
+        };
+    }
+
     // Handle color button click
     document.getElementById('color-btn').onclick = () => {
-        if (!selectedNode) return;
-        if (colorPopup.style.display === 'flex') {
+        if (disposed || !isCurrentRender() || !canvas.isConnected || !selectedNode) return;
+        if (colorPopup.style.display === 'flex' && (!tableActionsEnabled || colorPopupAnchorSource === 'toolbar')) {
             hideColorPopup(true);
             return;
         }
@@ -5145,15 +5383,10 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
     // the empty starter schema while layout is pending; refresh it when this
     // schema becomes active, preserving the user's filter and keyboard target.
     if (tableNavPopup?.style.display === 'block') {
-        const focusedTableName = tableNavList?.contains(document.activeElement)
-            ? document.activeElement.closest('.table-nav-item')?.dataset.tableName
-            : null;
+        const hadFocus = tableNavList?.contains(document.activeElement);
         renderTableNavList(tableNavSearch?.value || '');
         positionToolbarPopup(tableNavPopup, tableNavBtn);
-        if (focusedTableName) {
-            const nextFocus = [...tableNavList.querySelectorAll('.table-nav-item')].find(item => item.dataset.tableName === focusedTableName);
-            (nextFocus || tableNavSearch)?.focus({ preventScroll: true });
-        }
+        if (hadFocus && !tableNavList?.contains(document.activeElement)) tableNavSearch?.focus({ preventScroll: true });
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -5184,9 +5417,37 @@ export default async function runErdScript(schema, { darkMode = false, fullConne
         updateButtonsVisibility();
     }
 
+    function selectTable(name) {
+        if (disposed || !isCurrentRender() || !canvas.isConnected) return false;
+        const table = name === null ? null : schema.tables.find(item => item.name === name);
+        if (name !== null && !table) return false;
+        selectedNode = table;
+        contextManager.setSelectedNode(name);
+        updateButtonsVisibility();
+        requestRedraw();
+        return true;
+    }
+
     return {
         exportPng,
+        flushContext: () => !disposed && isCurrentRender() && canvas.isConnected && contextManager.flushPendingChanges(),
+        addStickyNote: () => !disposed && isCurrentRender() && stickyNotesLayer?.add() === true,
         setMinimapVisible,
+        setGridVisible(value, style = gridStyle) {
+            if (disposed || !isCurrentRender()) return false;
+            if (gridVisible === (value === true) && gridStyle === normalizeCanvasGridStyle(style)) return true;
+            gridVisible = value === true;
+            gridStyle = normalizeCanvasGridStyle(style);
+            requestRedraw();
+            return true;
+        },
+        dispose: disposeRenderer,
+        selectTable,
+        focusTable(name, options) {
+            if (name === null || !selectTable(name)) return false;
+            zoomToTable(name, options);
+            return true;
+        },
         setTableGroups(groups) {
             if (!tableGroupsEnabled || disposed || !isCurrentRender() || !canvas.isConnected) return false;
             tableGroupInteraction?.cancel();

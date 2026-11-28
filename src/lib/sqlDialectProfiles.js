@@ -201,6 +201,11 @@ function createTableShapeSignals(tokens) {
  */
 export function detectSqlDialectProfile(sql) {
     const lexed = tokenize(String(sql || ''), { skipComments: true });
+    return detectSqlDialectProfileFromTokens(lexed);
+}
+
+/** Internal parser handoff: reuse its identical lexical pass without caching user SQL. */
+export function detectSqlDialectProfileFromTokens(lexed) {
     // Malformed lexical input cannot safely select execution semantics.
     const tokens = lexed.errors.some(error => error?.severity !== 'warning') ? [] : lexed.tokens;
     const tableShapes = createTableShapeSignals(tokens);

@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { strFromU8, unzipSync } from 'fflate';
 import { expect, test } from '@playwright/test';
 
 const KEY = 'erdgo:documents:v1';
@@ -136,11 +138,11 @@ test('legacy SQL reloads, canvas edits save locally, and Data/Query work across 
     await expect(page.getByRole('button', { name: 'Open table users' })).toBeVisible();
     await expect(page.locator('.erd-data-view')).toContainText('Ada');
     await page.getByRole('button', { name: 'Query', exact: true }).click();
-    await page.getByTitle('Run query', { exact: true }).click();
-    await expect(page.getByRole('table', { name: 'Query result table' })).toContainText('Grace');
+    await page.getByTitle(/^Run query/).click();
+    await expect(page.getByRole('grid', { name: 'Query result table' })).toContainText('Grace');
     await page.getByRole('button', { name: 'ERD', exact: true }).click();
     await page.getByRole('button', { name: 'Query', exact: true }).click();
-    await expect(page.getByRole('table', { name: 'Query result table' })).toContainText('Ada');
+    await expect(page.getByRole('grid', { name: 'Query result table' })).toContainText('Ada');
     await page.getByRole('button', { name: 'Data', exact: true }).click();
     await expect(page.locator('.erd-data-view')).toContainText('Grace');
     await page.getByRole('button', { name: 'ERD', exact: true }).click();
@@ -148,4 +150,135 @@ test('legacy SQL reloads, canvas edits save locally, and Data/Query work across 
     const download = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Download PNG', exact: true }).click();
     expect((await download).suggestedFilename()).toMatch(/\.png$/);
+});
+
+test('SQL Explorer folders persist and export with their file contents', async ({ page }) => {
+    await seed(page);
+    await page.goto('/e/legacy');
+    await page.getByRole('button', { name: 'SQL Explorer', exact: true }).click();
+    const explorer = page.getByRole('complementary', { name: 'SQL Explorer' });
+    await explorer.getByRole('button', { name: 'New folder', exact: true }).click();
+    await explorer.getByRole('textbox', { name: 'New folder name' }).fill('Migrations');
+    await explorer.getByRole('button', { name: 'Create folder' }).click();
+    await explorer.getByRole('treeitem', { name: 'Migrations', exact: true }).click();
+    await explorer.getByRole('button', { name: 'New SQL file', exact: true }).click();
+    await page.getByTitle('Update SQL and ERD').click();
+    await expect(page.getByTitle('Update SQL and ERD')).toBeDisabled();
+    await page.reload();
+    const explorerToggle = page.getByRole('button', { name: 'SQL Explorer', exact: true });
+    if (await explorerToggle.getAttribute('aria-expanded') !== 'true') await explorerToggle.click();
+    await expect(explorer.getByRole('treeitem', { name: 'Migrations', exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Export SQL', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Export SQL files' });
+    await expect(dialog.getByRole('checkbox', { name: 'Include folder Migrations' })).toBeChecked();
+    const download = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: 'Download ZIP' }).click();
+    const files = unzipSync(await readFile(await (await download).path()));
+    expect(Object.keys(files).some(name => /^Migrations\/.+\.sql$/.test(name))).toBe(true);
+    expect(Object.values(files).some(bytes => strFromU8(bytes) === SQL)).toBe(true);
+});
+
+test('Data View saves a pending cell edit, imports rows and feeds read-only Query results', async ({ page }) => {
+    await seed(page);
+    await page.goto('/e/legacy');
+    await page.getByRole('button', { name: 'Data', exact: true }).click();
+    const grid = page.getByRole('grid', { name: 'users data' });
+    await grid.getByRole('gridcell', { name: 'Ada', exact: true }).dblclick();
+    await grid.getByRole('textbox', { name: 'Edit name, row 1' }).fill('Ada Lovelace');
+    await page.getByTitle('Update SQL and ERD').click();
+    await expect.poll(async () => (await readDocuments(page))[0].sql).toContain('Ada Lovelace');
+
+    await page.getByRole('button', { name: 'Import', exact: true }).click();
+    const importDialog = page.getByRole('dialog', { name: /Import/ });
+    await importDialog.getByLabel('Choose data file').setInputFiles({
+        name: 'users.csv', mimeType: 'text/csv', buffer: Buffer.from('id,name\n3,Katherine\n'),
+    });
+    await importDialog.getByRole('button', { name: 'Import 1 row' }).click();
+    await expect(grid.getByRole('gridcell', { name: 'Katherine', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Query', exact: true }).click();
+    await page.getByTitle(/^Run query/).click();
+    const results = page.getByRole('grid', { name: 'Query result table' });
+    await expect(results).toHaveAttribute('aria-readonly', 'true');
+    await expect(results).toContainText('Katherine');
+
+    await page.getByTitle('Update SQL and ERD').click();
+    await expect.poll(async () => (await readDocuments(page))[0].context.workspaceView).toBe('query');
+    await page.reload();
+    await expect(page.getByTitle(/^Run query/)).toBeVisible();
+});
+
+test('canvas notes and grid preferences save without rewriting SQL', async ({ page }) => {
+    await seed(page);
+    await page.goto('/e/legacy');
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Add note' }).click();
+    await page.getByRole('textbox', { name: 'Note text' }).fill('Review user retention');
+    await page.getByRole('button', { name: 'Grid', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: 'Dots', exact: true }).click();
+    await page.getByTitle('Update SQL and ERD').click();
+    await expect.poll(async () => (await readDocuments(page))[0].context.stickyNotes?.[0]?.text).toBe('Review user retention');
+    expect((await readDocuments(page))[0].sql).toBe(SQL);
+    await page.reload();
+    await expect(page.getByRole('textbox', { name: 'Note text' })).toHaveValue('Review user retention');
+    await page.getByRole('button', { name: 'Grid', exact: true }).click();
+    await expect(page.getByRole('menuitemradio', { name: 'Dots', exact: true })).toHaveAttribute('aria-checked', 'true');
+});
+
+test('the first local save keeps the active workspace and its view', async ({ page }) => {
+    await page.goto('/e/new');
+    await page.getByRole('button', { name: /Create with Sample/ }).click();
+    await page.getByRole('button', { name: 'Data', exact: true }).click();
+    const selectedTable = page.getByRole('button', { name: /^Open table / }).nth(1);
+    const name = (await selectedTable.getAttribute('aria-label')).replace('Open table ', '');
+    await selectedTable.click();
+    const grid = page.getByRole('grid', { name: `${name} data`, exact: true });
+    await expect(grid).toBeVisible();
+
+    await page.getByTitle('Save SQL and ERD').click();
+    await expect(page).toHaveURL(/\/e\/(?!new$)[^/]+$/);
+    await expect(grid).toBeVisible();
+    await expect.poll(async () => (await readDocuments(page))[0].context.workspaceView).toBe('data');
+    await page.reload();
+    await expect(grid).toBeVisible();
+});
+
+test('personal Gemini loads on submit and retries a failed transport download', async ({ page }) => {
+    await seed(page);
+    await page.addInitScript(() => localStorage.setItem('gemini_api_key', 'test-only-key'));
+    const bundles = [];
+    let requests = 0;
+    await page.route(/\/assets\/gemini-transport-[^/?]+\.js(?:\?|$)/, async route => {
+        bundles.push(new URL(route.request().url()));
+        if (bundles.length === 1) await route.abort();
+        else await route.continue();
+    });
+    await page.route('https://generativelanguage.googleapis.com/**', async route => {
+        const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+        if (route.request().method() === 'OPTIONS') {
+            await route.fulfill({ status: 204, headers });
+            return;
+        }
+        requests++;
+        await route.fulfill({
+            headers,
+            json: { candidates: [{ content: { role: 'model', parts: [{ text: 'Mock Gemini response.' }] }, finishReason: 'STOP' }] },
+        });
+    });
+
+    await page.goto('/e/legacy');
+    const prompt = page.getByRole('textbox', { name: 'AI prompt' });
+    await expect(prompt).toBeVisible();
+    expect(bundles).toHaveLength(0);
+    await prompt.fill('Explain this SQL');
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await expect(page.getByText('AI request failed', { exact: true })).toBeVisible();
+    expect(requests).toBe(0);
+
+    await prompt.fill('Explain this SQL');
+    await prompt.press('Enter');
+    await expect(page.getByText('Mock Gemini response.', { exact: true })).toBeVisible();
+    expect(bundles).toHaveLength(2);
+    expect(bundles[1].searchParams.has('retry')).toBe(true);
+    expect(requests).toBe(1);
 });

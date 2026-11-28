@@ -1,0 +1,44 @@
+/* Selected-table actions and focused appearance subviews. The header paint
+   entry keeps the original color-only geometry from ErdPanel/index.css. */
+.erd-table-actions { width: 100%; margin: 0 0 4px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.erd-table-actions-heading { display: flex; align-items: baseline; gap: 8px; min-width: 0; margin-bottom: 6px; font: 11px/1.4 var(--font-sans); }
+.erd-table-actions-heading strong { flex: 0 0 auto; font-weight: 650; }
+.erd-table-actions-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.erd-table-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr)); gap: 4px; }
+.erd-table-actions-grid button { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 32px; padding: 6px 7px; border: 0; border-radius: 4px; background: transparent; color: var(--foreground); font: 11px/1.3 var(--font-sans); text-align: start; cursor: pointer; }
+.erd-table-actions-grid button svg { flex: 0 0 15px; }
+.erd-table-actions-grid button span { min-width: 0; overflow-wrap: anywhere; }
+.erd-table-actions-grid button:hover { background: color-mix(in srgb, var(--foreground) 6%, transparent); }
+.erd-table-actions-grid button[aria-pressed='true'] { color: var(--theme-color); background: color-mix(in srgb, var(--theme-color) 8%, transparent); }
+.erd-table-actions-grid button[aria-pressed='true'] .lucide-star { fill: currentColor; }
+.erd-table-actions-grid button:focus-visible { outline: 1px solid var(--focus-outline); outline-offset: -1px; }
+.erd-table-actions-grid button:disabled { opacity: .45; cursor: default; }
+.erd-table-actions-grid button:disabled:hover { background: transparent; }
+#color-popup.color-popup--table-actions { border-radius: 6px; }
+#color-popup.color-popup--table-actions .color-popup-content { gap: 0; }
+#color-popup.color-popup--table-actions .color-popup-content > * { flex-shrink: 0; }
+#color-popup.color-popup--table-actions .color-swatch-grid { justify-content: space-between; }
+#color-popup.color-popup--table-actions .color-swatch-section-label { margin-bottom: 5px; }
+#color-popup.color-popup--table-actions .color-text-option { min-height: 28px; border-radius: 4px; }
+#color-popup.color-popup--table-actions #color-hex-row { min-height: 27px; border-radius: 4px; }
+#color-popup.color-popup--table-actions #color-hex-row { background: var(--button-bg); color: var(--foreground); border: 1px solid var(--action-border); }
+#color-popup.color-popup--table-actions #color-hex-input { color: inherit; }
+#color-popup [hidden] { display: none !important; }
+.erd-table-appearance-choices { width: 100%; }
+.erd-table-appearance-choices button { display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; min-height: 31px; padding: 6px 7px; border: 0; border-radius: 4px; color: var(--foreground); background: transparent; text-align: start; font: 11px/1.4 var(--font-sans); cursor: pointer; }
+.erd-table-appearance-choices button > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.erd-table-appearance-choices button > svg { flex-shrink: 0; }
+.erd-table-appearance-choices button i { flex: 0 0 12px; width: 12px; height: 12px; border: 1px solid var(--action-border); border-radius: 3px; }
+.erd-table-appearance-choices button small { max-width: 55px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: inherit; }
+.erd-table-appearance-choices button:hover, .erd-table-appearance-back button:hover { background: color-mix(in srgb, var(--foreground) 6%, transparent); }
+.erd-table-appearance-choices button:focus-visible, .erd-table-appearance-back button:focus-visible { outline: 1px solid var(--focus-outline); outline-offset: -1px; }
+.erd-table-appearance-back { display: flex; align-items: center; gap: 6px; width: 100%; margin: 0 0 8px; font: 11px/1.4 var(--font-sans); }
+.erd-table-appearance-back strong { min-width: 0; overflow-wrap: anywhere; font-weight: 650; }
+.erd-table-appearance-back button { display: grid; place-items: center; flex: 0 0 26px; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+.erd-table-actions-footer { width: 100%; margin-top: 9px; padding-top: 6px; border-top: 1px solid var(--border); }
+.erd-table-actions-footer #delete-table-btn { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 32px; padding: 6px 7px; border: 0; border-radius: 4px; background: transparent; color: var(--danger-color, #dc4545); font: 11px/1.4 var(--font-sans); text-align: start; cursor: pointer; }
+.erd-table-actions-footer #delete-table-btn:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+.erd-table-actions-footer #delete-table-btn svg { flex: 0 0 15px; width: 15px; height: 15px; margin: 0; }
+#color-popup #delete-table-btn svg path { stroke-width: 1.8; }
+.erd-table-actions-footer #delete-table-btn:focus-visible { outline: 1px solid var(--focus-outline); outline-offset: -1px; }
+.erd-table-actions-footer #delete-table-btn:disabled { opacity: .45; cursor: default; }

@@ -1,7 +1,9 @@
 import { normalizeConnectorEndpointSides, normalizeConnectorSide } from './erd-renderer/connectorRouting.js';
 import { normalizeTableGroups } from './erd-renderer/tableGroups.js';
+import { normalizeStickyNotes } from './erd-renderer/stickyNotes.js';
 
 const TABLE_HEADER_TEXT_MODES = new Set(['white', 'black']);
+const EMPTY_STICKY_NOTES = Object.freeze([]);
 const validTablePosition = value => value && typeof value === 'object' && !Array.isArray(value) && Number.isFinite(value.x) && Number.isFinite(value.y);
 const tableValueValidators = {
     tablePositions: validTablePosition,
@@ -76,9 +78,13 @@ export default class ContextManager {
         const tableGroups = normalizeTableGroups(this.context.tableGroups);
         if (tableGroups.length) this.context.tableGroups = tableGroups;
         else delete this.context.tableGroups;
+        const stickyNotes = normalizeStickyNotes(this.context.stickyNotes);
+        if (stickyNotes.length) this.context.stickyNotes = stickyNotes;
+        else delete this.context.stickyNotes;
 
         this.onContextChange = onContextChange;
         this._pendingNotification = false;
+        this._notificationRevision = 0;
     }
 
     // ===== GETTER METHODS =====
@@ -133,6 +139,21 @@ export default class ContextManager {
 
     get tableGroups() {
         return this.context.tableGroups || [];
+    }
+
+    get stickyNotes() {
+        return this.context.stickyNotes || EMPTY_STICKY_NOTES;
+    }
+
+    setStickyNotes(value) {
+        const notes = normalizeStickyNotes(value);
+        const previous = this.stickyNotes;
+        if (previous.length === notes.length && notes.every((note, index) => Object.keys(note).every(key => note[key] === previous[index][key]))) return true;
+        if (notes.length) this.context.stickyNotes = notes.map((note, index) => previous[index] && Object.keys(note).every(key => note[key] === previous[index][key]) ? previous[index] : note);
+        else delete this.context.stickyNotes;
+        // Inline input must reach Save synchronously, even before the next paint.
+        this._notifyChange();
+        return true;
     }
 
     // ===== SETTER METHODS =====
@@ -596,14 +617,27 @@ export default class ContextManager {
         return unique;
     }
 
+    /** Publish a completed gesture before Save/Undo can read a stale frame snapshot. */
+    flushPendingChanges() {
+        if (!this._pendingNotification) return false;
+        this._pendingNotification = false;
+        this._notificationRevision += 1;
+        this._notifyChange();
+        return true;
+    }
+
     _scheduleNotifyChange() {
         if (this._pendingNotification) return;
 
         this._pendingNotification = true;
+        const revision = ++this._notificationRevision;
 
         const scheduler = typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame : (cb) => setTimeout(cb, 0);
 
         scheduler(() => {
+            // A flushed frame must not duplicate its notification or consume a
+            // later gesture's pending update when the browser resumes drawing.
+            if (!this._pendingNotification || revision !== this._notificationRevision) return;
             this._pendingNotification = false;
             this._notifyChange();
         });

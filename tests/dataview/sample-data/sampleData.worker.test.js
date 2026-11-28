@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.resetModules(); });
+afterEach(() => { vi.doUnmock('@/features/data-view/lib/sampleData'); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.resetModules(); });
 
 it('inspects without loading dictionaries, reuses preparation and returns clean repeated batches', async () => {
     const messages = [];
@@ -24,4 +24,25 @@ it('inspects without loading dictionaries, reuses preparation and returns clean 
     expect(prepare).toHaveBeenCalledTimes(2);
     await worker.onmessage({ data: { ...input, tables: {} } });
     expect(messages.at(-1)).toMatchObject({ type: 'error', message: 'Select at least one table.' });
+});
+
+it('loads generation values only after an explicit Generate request and reuses the loaded module', async () => {
+    let generationLoads = 0;
+    const generate = vi.fn(() => ({ sql: '', totalRows: 1, previews: [], notes: [] }));
+    vi.doMock('@/features/data-view/lib/sampleData', () => { generationLoads++; return { generateSampleData: generate }; });
+    const worker = { postMessage: vi.fn() };
+    vi.stubGlobal('self', worker);
+    await import('@/features/data-view/lib/sampleData.worker');
+    expect(generationLoads).toBe(0);
+    await worker.onmessage({ data: { type: 'inspect', sql: 'CREATE TABLE t(id INT);', dialect: 'auto' } });
+    expect(worker.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'schema' }));
+    for (const data of [undefined, null, {}, { type: 'prefetch' }, { type: 'unknown' }]) {
+        await worker.onmessage({ data });
+        expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'error', message: 'Unknown sample-data request.' });
+    }
+    expect(generationLoads).toBe(0); expect(generate).not.toHaveBeenCalled();
+    await worker.onmessage({ data: { type: 'generate' } });
+    expect(generationLoads).toBe(1); expect(generate).toHaveBeenCalledTimes(1);
+    await worker.onmessage({ data: { type: 'generate' } });
+    expect(generationLoads).toBe(1); expect(generate).toHaveBeenCalledTimes(2);
 });

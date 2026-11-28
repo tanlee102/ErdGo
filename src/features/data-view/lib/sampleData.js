@@ -2,6 +2,7 @@
 import { createSqlExecutor } from './sqlExecutor';
 import { createSampleRandom, samplePerson, sampleValue, sampleValueKey } from './sampleDataValues';
 import { normalizeSampleValue } from './sampleDataTypes';
+import { cohereSampleTemporalValues } from './sampleDataTemporal';
 
 import { prepareSampleSchema, SAMPLE_DATA_LIMITS } from './sampleDataSchema';
 
@@ -20,7 +21,9 @@ function literal(value, dialect) {
         if (!Number.isFinite(value)) throw new Error('Generated numbers must be finite.');
         return String(value);
     }
-    if (typeof value === 'boolean') return dialect === 'postgres' ? String(value).toUpperCase() : value ? '1' : '0';
+    // SQLite/MySQL may materialize booleans as 0/1, but their SQL literals can
+    // still communicate the declared logical type. SQL Server BIT uses 0/1.
+    if (typeof value === 'boolean') return dialect === 'mssql' ? value ? '1' : '0' : String(value).toUpperCase();
     let text = String(value);
     if (text.includes('\0')) throw new Error('Custom values cannot contain a zero byte.');
     if (dialect === 'mysql') text = text.replace(/\\/g, '\\\\');
@@ -128,6 +131,9 @@ export function generateSampleData({ sql, dialect = 'auto', seed = 'erdgo', loca
         if (table.nullabilityPatterns) notes.add(`${table.label}: NULL and non-NULL values follow CHECK constraints; the optional NULL percentage applies to other fields.`);
         const runtime = findTable(executor.tables, table.name);
         const columns = table.columns.filter(column => !column.generatedExpr?.length && !column.autoIncrement && (config.columns?.[column.name]?.generator || column.suggested) !== 'default');
+        // Cross-column date CHECKs cannot be safely inferred from a field name.
+        // Keep their existing candidates and let the constraint validator decide.
+        const temporalColumns = runtime.checks?.length ? [] : columns;
         const uniqueNames = new Set(table.columns.filter(column => column.unique || column.pk && !runtime.compositePk?.length).map(column => column.name));
         const junctionLayout = junctionKeyLayout(runtime, executor.tables, uniqueNames);
         const offsets = new Map(columns.map(column => [column.name, runtime.rows.reduce((max, row) => Math.max(max, typeof row[column.name] === 'number' ? row[column.name] : 0), 0)]));
@@ -152,7 +158,8 @@ export function generateSampleData({ sql, dialect = 'auto', seed = 'erdgo', loca
                     const override = config.columns?.[column.name] || {};
                     const generator = override.generator && override.generator !== 'auto' ? override.generator : column.suggested;
                     if (pattern && nullRule(pattern, column.name) === true) { values[column.name] = null; continue; }
-                    if (/\[\]|BLOB|BINARY|BYTEA|GEOMETRY|GEOGRAPHY|XML|INTERVAL/i.test(column.type) || column.isComposite) {
+                    const bitString = /^(?:BIT|VARBIT)\b/i.test(column.type) && !(model.dialect === 'mssql' && /^BIT$/i.test(column.type) || model.dialect === 'mysql' && /^BIT(?:\s*\(\s*1\s*\))?$/i.test(column.type));
+                    if (/\[\]|BLOB|BINARY|BYTEA|GEOMETRY|GEOGRAPHY|XML|INTERVAL/i.test(column.type) || column.isComposite || bitString) {
                         if (!requiredValue(column)) { values[column.name] = null; notes.add(`${table.label}.${column.name}: unsupported complex type generated as NULL.`); continue; }
                         lastError = `${table.label}.${column.name}: complex type ${column.type} needs a database default or a nullable column.`;
                         if (table.nullabilityPatterns?.length > 1) continue candidate;
@@ -164,6 +171,8 @@ export function generateSampleData({ sql, dialect = 'auto', seed = 'erdgo', loca
                         values[column.name] = nullable ? null : sampleValue({ column, config: { ...override, generator }, ordinal, random, person, unique: uniqueNames.has(column.name), hints: column.hints, used: usedValues.get(column.name), spread: spreads.get(column.name) });
                     } catch (error) { throw new Error(`${table.label}, row ${rowIndex + 1}: ${error.message}`); }
                 }
+                const temporal = cohereSampleTemporalValues({ columns: temporalColumns, values, settings: config.columns || {}, ordinal: candidateOrdinal, random });
+                temporal.notes.forEach(note => notes.add(note));
                 // Copy whole FK tuples from one parent row. Overlapping FK groups
                 // must agree; a retry chooses a different tuple rather than breaking a link.
                 let conflict = false;

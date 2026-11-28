@@ -6,6 +6,9 @@ Notable changes to ERD Go are documented here. The format follows [Keep a Change
 
 ### Added
 
+- SQL Explorer folders, file-scoped editor controls, and selected SQL and ZIP downloads.
+- Local Data View row editing, validation, undo and redo, file import, and a shared read-only Query grid.
+- Canvas notes, grid styles, table search, alignment guides, and consolidated table actions.
 - Named SQL canvas table groups with saved membership and group movement.
 - Local sample-data generation with worker preparation, dictionaries, constraint validation, previews, and insertion into a new SQL tab.
 - A locally bundled Monaco runtime and worker, with immediate plain-source editing and retry after loading failures.
@@ -13,6 +16,8 @@ Notable changes to ERD Go are documented here. The format follows [Keep a Change
 
 ### Changed
 
+- Improved SQL diagnostics, SQLite replay, Query results, and sample generation across dialects.
+- Restored saved workbench selections and kept the current workspace live after its first local save.
 - Updated renderer first paint, device-pixel-ratio text, visibility culling, minimap, export bounds, panel resizing, and Data View INSERT caching from the read-only reference.
 - Reset each deliberate New SQL navigation and reject save callbacks belonging to unloaded or replaced documents.
 - Focused routes, navigation, source, dependencies, and guides on SQL to ERD with its Data/Query workflows.

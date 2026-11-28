@@ -261,7 +261,7 @@ const fixtures = [
             { table: 'invoices', column: 'customer_id', constraints: ['NN', 'IDX'], flags: ['fk', 'compositeIdx'] },
             { table: 'invoices', column: 'status', constraints: ['NN', 'IDX'], flags: ['compositeIdx'] },
             { table: 'invoice_lines', column: 'invoice_id', constraints: ['PK'], flags: ['pk', 'fk', 'compositePk'] },
-            { table: 'invoice_lines', column: 'amount_cents', constraints: ['NN'], extras: ['CHECK', 'amount_cents >= 0'] },
+            { table: 'invoice_lines', column: 'amount_cents', constraints: ['NN'], extras: ['CHECK', '"amount_cents" >= 0'] },
         ],
     },
     {
@@ -280,7 +280,7 @@ const fixtures = [
             { table: 'artists', column: 'sort_name', extras: ['GENERATED ALWAYS AS', 'lower(name)', 'STORED'] },
             { table: 'albums', column: 'artist_id', constraints: ['NN', 'IDX'], flags: ['fk', 'compositeIdx'] },
             { table: 'tracks', column: 'album_id', constraints: ['NN', 'IDX'], flags: ['fk', 'compositeIdx'] },
-            { table: 'tracks', column: 'duration_ms', constraints: ['NN'], extras: ['CHECK', 'duration_ms >= 0'] },
+            { table: 'tracks', column: 'duration_ms', constraints: ['NN'], extras: ['CHECK', '[duration_ms] >= 0'] },
             { table: 'playlist_track', column: 'playlist_id', constraints: ['PK'], flags: ['pk', 'fk', 'compositePk'] },
             { table: 'playlist_track', column: 'track_id', constraints: ['PK'], flags: ['pk', 'fk', 'compositePk'] },
         ],

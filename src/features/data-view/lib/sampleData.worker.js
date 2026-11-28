@@ -3,6 +3,12 @@ let prepared;
 
 self.onmessage = async event => {
     try {
+        // Only an explicit generation request may download/initialize values.
+        // Unknown messages must not accidentally cross the lazy boundary.
+        if (!event?.data || !['inspect', 'generate'].includes(event.data.type)) {
+            self.postMessage({ type: 'error', message: 'Unknown sample-data request.' });
+            return;
+        }
         if (event.data.type === 'inspect') {
             const { prepareSampleSchema } = await import('./sampleDataSchema').catch(() => { throw new Error('The schema inspector could not load. Check your connection and reopen the generator.'); });
             prepared = prepareSampleSchema(event.data.sql, event.data.dialect);

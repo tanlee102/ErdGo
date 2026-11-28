@@ -314,6 +314,13 @@
     min-height: 0;
     border-top: 1px solid var(--border);
 }
+.tv-structure-split { display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-bottom: 0; }
+.tv-structure-split .tv-section-head { flex-shrink: 0; }
+.tv-structure-split .tv-section-toolbar { flex-shrink: 0; }
+.tv-structure-split .tv-section-body { flex: 1; min-height: 0; }
+.tv-structure-split .tv-schema-rows { height: 100%; max-height: none; overflow-y: auto; }
+.tv-section-grow .dg { min-height: 0; }
+.pane-divider + .tv-section-grow { border-top: 0; }
 
 .tv-section-grow.tv-section-expanded {
     flex: 1;
@@ -395,7 +402,20 @@
     color: #6cc9a0;
 }
 
+.tv-sql-definition-btn:hover:not(:disabled),
+.dark-theme .tv-sql-definition-btn:hover:not(:disabled) {
+    color: var(--action-color);
+}
+.tv-sql-definition-btn:focus-visible {
+    outline: 2px solid var(--action-color);
+    outline-offset: -3px;
+}
+
 .tv-section-head--structure span:first-of-type {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: #5b8ad8;
     font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
     font-size: 12px;
@@ -455,8 +475,9 @@
     display: flex;
     flex-direction: column;
     flex: 1;
-    overflow: auto;
-    padding-bottom: 32px;
+    min-height: 0;
+    overflow: hidden;
+    padding-bottom: 0;
 }
 
 /* ── ERD-Style Rows ── */
@@ -509,6 +530,17 @@
     color: var(--muted);
     white-space: nowrap;
 }
+
+/* One aligned name/type/rules rhythm, even for fields without key icons. */
+.tv-schema-rows .tv-erd-row { min-height: 32px; padding: 6px 12px; gap: 12px; }
+.tv-schema-rows .tv-erd-col-name { flex: 1; font-size: 12px; gap: 7px; }
+.tv-erd-col-icon { display: inline-flex; align-items: center; justify-content: center; width: 14px; flex: 0 0 14px; }
+.tv-erd-col-icon svg { width: 12px; height: 12px; }
+.tv-erd-col-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tv-schema-rows .tv-erd-col-right { width: 58%; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.tv-schema-rows .tv-erd-col-type { max-width: 100%; min-width: 0; justify-self: start; overflow: hidden; text-overflow: ellipsis; font-size: 11px; padding: 2px 5px; border-radius: 3px; background: var(--status-bg); }
+.tv-erd-col-flags { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; min-width: 0; gap: 4px; }
+.tv-erd-col-flags abbr { text-decoration: none; cursor: help; }
 
 .tv-tag {
     display: inline-block;

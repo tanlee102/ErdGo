@@ -1,7 +1,8 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import ApiKeyModal from './ApiKeyModal';
-import { geminiCode } from './material';
+import { createDeferredRuntimeLoader } from '@/lib/loadDeferredRuntime';
+import geminiTransportUrl from './geminiTransportUrl';
 import { buildAiRepairInstruction, preflightAiResult } from '@/features/editor/lib/aiPreflight';
 import { useNotifications } from '@/components/Notifications';
 
@@ -22,6 +23,8 @@ const USER_API_KEY_MODELS = [
     { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (existing users)' },
     { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (existing users)' },
 ];
+
+const geminiTransport = createDeferredRuntimeLoader(geminiTransportUrl, () => import('./material'));
 
 export default function ChatInput({
     activeFileId,
@@ -56,7 +59,6 @@ export default function ChatInput({
     const [promptValue, setPromptValue] = useState('');
     const [conversationalResponse, setConversationalResponse] = useState('');
     const promptRef = useRef(null);
-    const latestFileRef = useRef(activeFileId);
     const inFlightRequestRef = useRef(null);
 
     // A saved key can be paused without deleting it from this browser.
@@ -102,9 +104,7 @@ export default function ChatInput({
         setModel(e.target.value);
     };
 
-    useEffect(() => {
-        latestFileRef.current = activeFileId;
-        inFlightRequestRef.current = null;
+    useLayoutEffect(() => {
         setIsLoading(false);
         setExplanation('');
         setPromptError('');
@@ -115,9 +115,14 @@ export default function ChatInput({
         if (promptRef.current) {
             promptRef.current.textContent = '';
         }
+        return () => {
+            inFlightRequestRef.current?.abort();
+            inFlightRequestRef.current = null;
+        };
     }, [activeFileId, setCurrentlyProcessingAi]);
 
     const sendToAi = async () => {
+        if (inFlightRequestRef.current) return;
         const prompt = promptRef.current?.textContent?.trim();
         if (!prompt) {
             setPromptError('Please enter a prompt');
@@ -136,13 +141,13 @@ export default function ChatInput({
             return;
         }
 
-        const requestId = `${activeFileId || 'unknown'}-${Date.now()}`;
+        const request = new AbortController();
         const requestPrompt = prompt;
         // Keep an existing review visible while its candidate is sent as the
         // base for this follow-up request. The new response replaces it only
         // after it has passed validation.
         const preservesPendingReview = showAiSuggestions;
-        inFlightRequestRef.current = requestId;
+        inFlightRequestRef.current = request;
 
         setIsLoading(true);
         setCurrentlyProcessingAi(true);
@@ -161,16 +166,20 @@ export default function ChatInput({
 
         try {
             const requestAi = async (promptToSend, repairReason = null) => {
-                return geminiCode(sqlInput, promptToSend, model, apiKey, { tabWorkspace, repairReason });
+                const { geminiCode } = await geminiTransport.load();
+                if (request.signal.aborted) return null;
+                return geminiCode(sqlInput, promptToSend, model, apiKey, { tabWorkspace, repairReason, signal: request.signal });
             };
 
             let result = await requestAi(requestPrompt);
+            if (request.signal.aborted) return;
             let preflight = preflightAiResult({ result, tabWorkspace, sqlInput });
 
             if (!preflight.ok && !result?.isConversational && preflight.repairable !== false) {
                 // One automatic repair keeps the workflow smooth while still
                 // requiring the repaired response to pass the same validation.
-                result = await requestAi(requestPrompt, buildAiRepairInstruction(preflight.reason));
+                result = await requestAi(requestPrompt, buildAiRepairInstruction(preflight.reason, { hasTabWorkspace: Boolean(tabWorkspace) }));
+                if (request.signal.aborted) return;
                 preflight = preflightAiResult({ result, tabWorkspace, sqlInput });
                 if (!preflight.ok) {
                     throw new Error(`The AI response could not be safely repaired: ${preflight.reason}`);
@@ -179,7 +188,7 @@ export default function ChatInput({
 
             const { suggestedCode, explanation: aiExplanation, isConversational, tabChanges } = result;
 
-            if (inFlightRequestRef.current !== requestId || latestFileRef.current !== activeFileId) {
+            if (inFlightRequestRef.current !== request) {
                 return;
             }
 
@@ -227,7 +236,7 @@ export default function ChatInput({
                 setPromptValue('');
             }
         } catch (error) {
-            if (inFlightRequestRef.current !== requestId || latestFileRef.current !== activeFileId) {
+            if (inFlightRequestRef.current !== request) {
                 return;
             }
 
@@ -235,7 +244,7 @@ export default function ChatInput({
             onAiRequestFailure?.({ preservesPendingReview });
             notifyError(error.message || 'Failed to get AI suggestions. Please try again.', { title: 'AI request failed' });
         } finally {
-            if (inFlightRequestRef.current === requestId && latestFileRef.current === activeFileId) {
+            if (inFlightRequestRef.current === request) {
                 inFlightRequestRef.current = null;
                 setCurrentlyProcessingAi(false);
                 setIsLoading(false);
@@ -244,7 +253,7 @@ export default function ChatInput({
     };
 
     const handleKeyDown = (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
             sendToAi();
         }
@@ -326,6 +335,10 @@ export default function ChatInput({
             <div
                 className={`ai-prompt-input__field ${currentlyProcessingAi ? 'ai-prompt-input__field--disabled' : ''} ${!promptValue ? 'ai-prompt-input__field--empty' : ''}`}
                 contentEditable={!currentlyProcessingAi}
+                role="textbox"
+                aria-label="AI prompt"
+                aria-multiline="true"
+                aria-readonly={currentlyProcessingAi}
                 ref={promptRef}
                 data-placeholder="Ask AI to edit SQL..."
                 spellCheck={false}
@@ -358,7 +371,7 @@ export default function ChatInput({
                     <span>SQL Guide</span>
                 </a>
                 <div className="ai-prompt-input__model-container">
-                    <select className="ai-prompt-input__model" value={model} onChange={handleModelChange} disabled={isLoading}>
+                    <select className="ai-prompt-input__model" aria-label="Model" value={model} onChange={handleModelChange} disabled={isLoading}>
                         {availableModels.map((m) => (
                             <option key={m.value} value={m.value}>
                                 {m.label}
@@ -366,7 +379,7 @@ export default function ChatInput({
                         ))}
                     </select>
                 </div>
-                <button type="button" className="ai-prompt-input__btn send" onClick={sendToAi} disabled={isLoading}>
+                <button type="button" className="ai-prompt-input__btn send" aria-label="Send message" onClick={sendToAi} disabled={isLoading}>
                     {isLoading ? (
                         <span className="ai-prompt-input__spinner"></span>
                     ) : (

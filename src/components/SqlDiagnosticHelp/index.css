@@ -1,0 +1,11 @@
+/* Secondary guidance wraps within existing error surfaces at narrow widths. */
+.sql-diagnostic-help {
+    display: block;
+    margin-top: 4px;
+    color: var(--text-secondary, #586069);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+    white-space: normal;
+}

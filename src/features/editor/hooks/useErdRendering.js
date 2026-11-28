@@ -5,8 +5,12 @@ import runErdScript from '@/lib/genErdScript';
 import { inferRelationships } from '@/lib/relationshipInference';
 import { scoreErdSchema } from '@/lib/schemaQualityScore';
 import { normalizeTableGroups } from '@/lib/erd-renderer/tableGroups';
+import { normalizeStickyNotes, STICKY_NOTE_LIMIT } from '@/lib/erd-renderer/stickyNotes';
+import { normalizeCanvasGridStyle } from '@/lib/erd-renderer/canvasGuides';
 import { useConfirm } from '@/components/ConfirmDialog';
 import { useNotifications } from '@/components/Notifications';
+import { isSqlWorkspaceView, SQL_WORKSPACE_VIEW_KEY } from '../lib/sqlWorkspaceView';
+import { getSqlDataTableName, SQL_DATA_VIEW_KEY } from '../lib/sqlDataSelection';
 
 const RELATIONSHIP_INFERENCE_CONTEXT_KEY = 'relationshipInferenceDecisions';
 const NO_INFERRED_RELATIONS = [];
@@ -36,11 +40,14 @@ function getStoredBooleanDefaultTrue(context, key) {
     return context?.[key] !== false;
 }
 
-function getBooleanPreferences(context) {
+function getDisplayPreferences(context) {
     const preferences = {};
     if (typeof context?.fullConnect === 'boolean') preferences.fullConnect = context.fullConnect;
     if (typeof context?.showTableOwnerLabels === 'boolean') preferences.showTableOwnerLabels = context.showTableOwnerLabels;
     if (typeof context?.headerActionsAlwaysVisible === 'boolean') preferences.headerActionsAlwaysVisible = context.headerActionsAlwaysVisible;
+    if (typeof context?.minimapOpen === 'boolean') preferences.minimapOpen = context.minimapOpen;
+    if (typeof context?.gridVisible === 'boolean') preferences.gridVisible = context.gridVisible;
+    if (['dots', 'lines', 'crosses'].includes(context?.gridStyle)) preferences.gridStyle = context.gridStyle;
     return preferences;
 }
 
@@ -102,6 +109,9 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
     const [fullConnect, setFullConnectState] = useState(false);
     const [showTableOwnerLabels, setShowTableOwnerLabelsState] = useState(false);
     const [headerActionsAlwaysVisible, setHeaderActionsAlwaysVisibleState] = useState(true);
+    const [minimapOpen, setMinimapOpenState] = useState(false);
+    const [gridVisible, setGridVisibleState] = useState(false);
+    const [gridStyle, setGridStyleState] = useState('lines');
     const [relationshipInferenceOpen, setRelationshipInferenceOpen] = useState(false);
     const [showRelationshipSuggestionConnectors, setShowRelationshipSuggestionConnectors] = useState(false);
     const [relationshipCandidates, setRelationshipCandidates] = useState([]);
@@ -111,15 +121,20 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
     const [renderState, setRenderState] = useState({ phase: 'idle', contextLoadVersion });
     const [tableGroupEditRequest, setTableGroupEditRequest] = useState(null);
     const [tableGroupsReady, setTableGroupsReady] = useState(false);
+    const [stickyNoteCount, setStickyNoteCount] = useState(0);
     const [tableGroupsView, setTableGroupsView] = useState({ groups: [], tables: [], selectedTableName: undefined });
     const exportPngRef = useRef(null);
+    const flushContextRef = useRef(null);
     const setMinimapVisibleRef = useRef(null);
+    const setGridVisibleRef = useRef(null);
+    const minimapVisibilityRef = useRef(false);
     const renderSeqRef = useRef(0);
     const autoColorRequestRef = useRef(null);
     const knownTableNamesRef = useRef(new Set());
     const knownTablesContextVersionRef = useRef(null);
     const jumpToTableCallbackRef = useRef(null);
     const tableGroupsApiRef = useRef(null);
+    const stickyNotesApiRef = useRef(null);
     const paintedRenderRef = useRef(null);
     const tableGroupsAccessRef = useRef({ isLoading, isAiPreview, contextLoadVersion });
     useLayoutEffect(() => {
@@ -131,9 +146,13 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
     useEffect(() => {
         if (isLoading) return;
         const context = erdContextRef.current;
+        setStickyNoteCount(normalizeStickyNotes(context?.stickyNotes).length);
         setFullConnectState(getStoredBoolean(context, 'fullConnect'));
         setShowTableOwnerLabelsState(getStoredBoolean(context, 'showTableOwnerLabels'));
         setHeaderActionsAlwaysVisibleState(getStoredBooleanDefaultTrue(context, 'headerActionsAlwaysVisible'));
+        setMinimapOpenState(getStoredBoolean(context, 'minimapOpen'));
+        setGridVisibleState(getStoredBoolean(context, 'gridVisible'));
+        setGridStyleState(normalizeCanvasGridStyle(context?.gridStyle));
         setRelationshipInferenceOpen(false);
         setShowRelationshipSuggestionConnectors(false);
         setTableGroupEditRequest(null);
@@ -156,6 +175,19 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
     const setFullConnect = useCallback((nextValue) => updateFilePreference('fullConnect', nextValue, setFullConnectState), [updateFilePreference]);
     const setShowTableOwnerLabels = useCallback((nextValue) => updateFilePreference('showTableOwnerLabels', nextValue, setShowTableOwnerLabelsState), [updateFilePreference]);
     const setHeaderActionsAlwaysVisible = useCallback((nextValue) => updateFilePreference('headerActionsAlwaysVisible', nextValue, setHeaderActionsAlwaysVisibleState), [updateFilePreference]);
+    const setMinimapOpen = useCallback((nextValue) => updateFilePreference('minimapOpen', nextValue, setMinimapOpenState), [updateFilePreference]);
+    const setGridVisible = useCallback((nextValue) => {
+        updateFilePreference('gridVisible', nextValue, setGridVisibleState);
+        setGridVisibleRef.current?.(nextValue === true);
+    }, [updateFilePreference]);
+    const setGridStyle = useCallback(style => {
+        const nextStyle = normalizeCanvasGridStyle(style);
+        erdContextRef.current = { ...erdContextRef.current, gridVisible: true, gridStyle: nextStyle };
+        setGridVisibleState(true);
+        setGridStyleState(nextStyle);
+        setErdContextVersion(version => version + 1);
+        setGridVisibleRef.current?.(true, nextStyle);
+    }, [erdContextRef]);
 
     // Callback to receive context updates from runErdScript
     // IMPORTANT: Merge with existing context to preserve splitterSize and other UI state
@@ -166,16 +198,24 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
             // Preserve UI state not mutated by ContextManager. This prevents a
             // stale canvas callback from discarding a just-clicked file option.
             const preservedSplitterSize = erdContextRef.current?.splitterSize;
-            const booleanPreferences = getBooleanPreferences(erdContextRef.current);
+            const displayPreferences = getDisplayPreferences(erdContextRef.current);
             const relationshipInferenceDecisions = erdContextRef.current?.[RELATIONSHIP_INFERENCE_CONTEXT_KEY];
-            const { fullConnect: _canvasFullConnect, showTableOwnerLabels: _canvasShowTableOwnerLabels, headerActionsAlwaysVisible: _canvasHeaderActionsAlwaysVisible, ...canvasContext } = newContext || {};
+            const workspaceView = erdContextRef.current?.[SQL_WORKSPACE_VIEW_KEY];
+            const dataView = getSqlDataTableName(erdContextRef.current) === null ? null : erdContextRef.current[SQL_DATA_VIEW_KEY];
+            // Renderer snapshots cannot replace editor-owned folder metadata.
+            const sqlExplorer = erdContextRef.current?.sqlExplorer;
+            const { fullConnect: _canvasFullConnect, showTableOwnerLabels: _canvasShowTableOwnerLabels, headerActionsAlwaysVisible: _canvasHeaderActionsAlwaysVisible, minimapOpen: _canvasMinimapOpen, gridVisible: _canvasGridVisible, gridStyle: _canvasGridStyle, workspaceView: _canvasWorkspaceView, dataView: _canvasDataView, sqlExplorer: _canvasSqlExplorer, ...canvasContext } = newContext || {};
             erdContextRef.current = {
                 ...canvasContext,
-                ...booleanPreferences,
+                ...displayPreferences,
                 ...(relationshipInferenceDecisions && { [RELATIONSHIP_INFERENCE_CONTEXT_KEY]: relationshipInferenceDecisions }),
                 ...(preservedSplitterSize !== undefined && { splitterSize: preservedSplitterSize }),
+                ...(isSqlWorkspaceView(workspaceView) && { [SQL_WORKSPACE_VIEW_KEY]: workspaceView }),
+                ...(dataView && { [SQL_DATA_VIEW_KEY]: dataView }),
+                ...(sqlExplorer && typeof sqlExplorer === 'object' && !Array.isArray(sqlExplorer) && { sqlExplorer }),
             };
             setErdContextVersion((prev) => prev + 1);
+            setStickyNoteCount(normalizeStickyNotes(newContext?.stickyNotes).length);
         },
         [erdContextRef, isAiPreview],
     );
@@ -412,6 +452,14 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
         return api.setTableGroups(normalizeTableGroups(groups)) === true;
     }, [contextLoadVersion]);
 
+    const addStickyNote = useCallback(() => {
+        const access = tableGroupsAccessRef.current, api = stickyNotesApiRef.current;
+        if (access.isLoading || access.isAiPreview || access.contextLoadVersion !== contextLoadVersion
+            || api?.contextLoadVersion !== contextLoadVersion || api?.runId !== renderSeqRef.current
+            || paintedRenderRef.current !== api?.runId) return false;
+        return api.add() === true;
+    }, [contextLoadVersion]);
+
     useEffect(() => {
         setTableGroupsView({
             groups: normalizeTableGroups(erdContextRef.current?.tableGroups),
@@ -429,7 +477,8 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
         }
     }, [sqlInput, isLoading]);
 
-    // Render ERD when schema changes
+    // The ref's identity is stable across conversions. Its revision must also
+    // trigger layout when preview SQL changes without a committed SQL edit.
     useEffect(() => {
         // The parsed schema and canvas are independent of Monaco's deferred
         // download. Start layout as soon as document hydration has completed.
@@ -444,6 +493,9 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
             const runId = (renderSeqRef.current += 1);
             const isCurrentRender = () => renderSeqRef.current === runId;
             tableGroupsApiRef.current = null;
+            stickyNotesApiRef.current = null;
+            setGridVisibleRef.current = null;
+            flushContextRef.current = null;
             paintedRenderRef.current = null;
             setTableGroupsReady(false);
             setRenderState({ phase: 'rendering', contextLoadVersion });
@@ -501,6 +553,14 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
                     setRenderState({ phase: 'ready', contextLoadVersion });
                 },
                 tableGroupsEnabled: true,
+                tableActionsEnabled: true,
+                alignmentGuidesEnabled: true,
+                stickyNotesEnabled: true,
+                stickyNotesEditable: !isAiPreview,
+                onStickyNotesChange: () => {
+                    const access = tableGroupsAccessRef.current;
+                    return isCurrentRender() && !access.isLoading && !access.isAiPreview && access.contextLoadVersion === contextLoadVersion;
+                },
                 onTableGroupEdit: isAiPreview ? null : (id) => {
                     const access = tableGroupsAccessRef.current;
                     if (!isCurrentRender() || access.isLoading || access.isAiPreview || access.contextLoadVersion !== contextLoadVersion) return;
@@ -521,8 +581,15 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
                     // current renderer has initialized them successfully.
                     if (api && autoColorRequestRef.current === autoColorRequest) autoColorRequestRef.current = null;
                     exportPngRef.current = api?.exportPng || null;
+                    flushContextRef.current = api?.flushContext || null;
                     setMinimapVisibleRef.current = api?.setMinimapVisible || null;
+                    // Panel visibility can change while layout is pending.
+                    // Apply its latest request when this renderer becomes ready.
+                    setMinimapVisibleRef.current?.(minimapVisibilityRef.current);
+                    setGridVisibleRef.current = api?.setGridVisible || null;
+                    setGridVisibleRef.current?.(getStoredBoolean(erdContextRef.current, 'gridVisible'), normalizeCanvasGridStyle(erdContextRef.current?.gridStyle));
                     tableGroupsApiRef.current = typeof api?.setTableGroups === 'function' ? { runId, contextLoadVersion, setTableGroups: api.setTableGroups } : null;
+                    stickyNotesApiRef.current = typeof api?.addStickyNote === 'function' ? { runId, contextLoadVersion, add: api.addStickyNote } : null;
                     setTableGroupsReady(Boolean(tableGroupsApiRef.current));
                 })
                 .catch((error) => {
@@ -531,7 +598,10 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
                     setRenderState({ phase: 'error', contextLoadVersion });
                     exportPngRef.current = null;
                     setMinimapVisibleRef.current = null;
+                    setGridVisibleRef.current = null;
+                    flushContextRef.current = null;
                     tableGroupsApiRef.current = null;
+                    stickyNotesApiRef.current = null;
                 });
             // Pending layouts and notifications belong to this committed run,
             // including when a route unmounts before its layout has resolved.
@@ -539,10 +609,13 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
                 if (!isCurrentRender()) return;
                 renderSeqRef.current += 1;
                 tableGroupsApiRef.current = null;
+                stickyNotesApiRef.current = null;
+                setGridVisibleRef.current = null;
+                flushContextRef.current = null;
                 paintedRenderRef.current = null;
             };
         }
-    }, [flag, theme, fullConnect, handleTableDelete, handleCanvasSchemaEdit, handleJumpToTable, handleRelationshipReconnect, handleRelationshipReconnectTargets, onErdContextChange, schemaRef, isLoading, erdContextRef, isAiPreview, runSqlTabOperation, showTableOwnerLabels, headerActionsAlwaysVisible, inferredRelationsToRender, contextLoadVersion]);
+    }, [flag, theme, fullConnect, handleTableDelete, handleCanvasSchemaEdit, handleJumpToTable, handleRelationshipReconnect, handleRelationshipReconnectTargets, onErdContextChange, schemaRef, schemaVersion, isLoading, erdContextRef, isAiPreview, runSqlTabOperation, showTableOwnerLabels, headerActionsAlwaysVisible, inferredRelationsToRender, contextLoadVersion]);
 
     const triggerAutoColor = useCallback(() => {
         autoColorRequestRef.current = { contextLoadVersion };
@@ -561,11 +634,18 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
         flag,
         setFlag,
         fullConnect,
+        tableActions: true,
         setFullConnect,
         showTableOwnerLabels,
         setShowTableOwnerLabels,
         headerActionsAlwaysVisible,
         setHeaderActionsAlwaysVisible,
+        minimapOpen,
+        setMinimapOpen,
+        gridVisible,
+        setGridVisible,
+        gridStyle,
+        setGridStyle,
         relationshipInference: {
             isOpen: relationshipInferenceOpen,
             setIsOpen: setRelationshipInferenceOpen,
@@ -582,6 +662,12 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
             schemaQuality,
         },
         schemaQuality,
+        stickyNotes: {
+            documentKey: contextLoadVersion,
+            disabled: isLoading || isAiPreview || renderState.contextLoadVersion !== contextLoadVersion || renderState.phase !== 'ready'
+                || stickyNoteCount >= STICKY_NOTE_LIMIT,
+            add: addStickyNote,
+        },
         tableGroups: {
             ...tableGroupsView,
             documentKey: contextLoadVersion,
@@ -598,12 +684,14 @@ export function useErdRendering({ theme, erdContextRef, isLoading, isAiPreview =
         triggerAutoColor,
         applyNewTableDefaults,
         jumpToTableCallbackRef,
+        flushContext: useCallback(() => flushContextRef.current?.(), []),
         exportPng: (options) => {
             const exporter = exportPngRef.current;
             return exporter ? exporter(options) : null;
         },
         setMinimapVisible: (visible) => {
-            setMinimapVisibleRef.current?.(visible === true);
+            minimapVisibilityRef.current = visible === true;
+            setMinimapVisibleRef.current?.(minimapVisibilityRef.current);
         },
     };
 }

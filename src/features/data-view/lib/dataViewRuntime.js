@@ -1633,18 +1633,24 @@ export function createSqlExecutor(options = {}) {
         function readDeferrabilityFromTokens(toks, startIdx = 0) {
             let deferrable = false;
             let initiallyDeferred = false;
+            let explicitlyNotDeferrable = false;
             for (let p = startIdx; p < toks.length; p++) {
                 const word = tokenWordValue(toks[p]);
                 const nextWord = tokenWordValue(toks[p + 1]);
                 if (word === 'NOT' && nextWord === 'DEFERRABLE') {
+                    explicitlyNotDeferrable = true;
                     deferrable = false;
                     initiallyDeferred = false;
                     p++;
                 } else if (word === 'DEFERRABLE') {
+                    explicitlyNotDeferrable = false;
                     deferrable = true;
                 } else if (word === 'INITIALLY' && nextWord === 'DEFERRED') {
-                    deferrable = true;
-                    initiallyDeferred = true;
+                    // Explicit NOT DEFERRABLE remains immediate. The
+                    // permissive INITIALLY-only shorthand still recovers as
+                    // deferred when there was no explicit prohibition.
+                    deferrable = !explicitlyNotDeferrable;
+                    initiallyDeferred = deferrable;
                     p++;
                 } else if (word === 'INITIALLY' && nextWord === 'IMMEDIATE') {
                     initiallyDeferred = false;
@@ -1830,6 +1836,7 @@ export function createSqlExecutor(options = {}) {
             let pkImpliedNotNull = false;
             let deferrable = false;
             let initiallyDeferred = false;
+            let explicitlyNotDeferrable = false;
 
             // PostgreSQL SERIAL family — these types imply auto-increment
             // and NOT NULL (Postgres expands SERIAL to INT DEFAULT nextval()).
@@ -1869,8 +1876,12 @@ export function createSqlExecutor(options = {}) {
                         p++;
                         if (p < toks.length && toks[p].type === 'KW' && toks[p].value.toUpperCase() === 'NULL') {
                             notNull = true;
+                            // A later explicit NOT NULL is independent of PK
+                            // nullability, including ordinary SQLite rowid tables.
+                            pkImpliedNotNull = false;
                             p++;
                         } else if (p < toks.length && toks[p].type === 'KW' && toks[p].value.toUpperCase() === 'DEFERRABLE') {
+                            explicitlyNotDeferrable = true;
                             deferrable = false;
                             initiallyDeferred = false;
                             p++;
@@ -1911,6 +1922,7 @@ export function createSqlExecutor(options = {}) {
                         continue;
                     }
                     if (kw === 'DEFERRABLE') {
+                        explicitlyNotDeferrable = false;
                         deferrable = true;
                         p++;
                         continue;
@@ -1920,8 +1932,8 @@ export function createSqlExecutor(options = {}) {
                         if (mode?.type === 'KW') {
                             const word = mode.value.toUpperCase();
                             if (word === 'DEFERRED') {
-                                deferrable = true;
-                                initiallyDeferred = true;
+                                deferrable = !explicitlyNotDeferrable;
+                                initiallyDeferred = deferrable;
                                 p += 2;
                                 continue;
                             }
@@ -2383,6 +2395,7 @@ export function createSqlExecutor(options = {}) {
                         let onUpdate = null;
                         let deferrable = false;
                         let initiallyDeferred = false;
+                        let explicitlyNotDeferrable = false;
                         while (consumeKW('ON')) {
                             const eventToken = next();
                             const event = tokenWordValue(eventToken);
@@ -2400,6 +2413,7 @@ export function createSqlExecutor(options = {}) {
                         }
                         if (consumeKW('NOT')) {
                             if (consumeKW('DEFERRABLE')) {
+                                explicitlyNotDeferrable = true;
                                 deferrable = false;
                                 initiallyDeferred = false;
                             }
@@ -2408,8 +2422,8 @@ export function createSqlExecutor(options = {}) {
                         }
                         if (consumeKW('INITIALLY')) {
                             if (consumeKW('DEFERRED')) {
-                                deferrable = true;
-                                initiallyDeferred = true;
+                                deferrable = !explicitlyNotDeferrable;
+                                initiallyDeferred = deferrable;
                             } else if (consumeKW('IMMEDIATE')) {
                                 initiallyDeferred = false;
                             }
@@ -2822,7 +2836,7 @@ export function createSqlExecutor(options = {}) {
         //  the parser keeps its "never throw on user SQL" contract.
         //
         //  Order of checks (matches the comments inline below):
-        //    1. NOT NULL (PK implies NN — columns flagged either way).
+        //    1. NOT NULL (PK implies NN except nullable SQLite rowid-table keys).
         //    2. PRIMARY KEY uniqueness — composite PK uses TUPLE equality.
         //    3. Single-column UNIQUE — only set on truly single-col UQ.
         //    4. Composite UNIQUE — tuple equality, like composite PK.
@@ -2836,13 +2850,26 @@ export function createSqlExecutor(options = {}) {
             // Build a case-insensitive map once so we tolerate INSERT col-list
             // case differences (USERS vs users) without false NOT-NULL hits.
             const rowKeys = Object.keys(row);
-            const keyOf = (name) => rowKeys.find((k) => k.toLowerCase() === name.toLowerCase());
+            const rowKeyByName = new Map();
+            for (const key of rowKeys) {
+                const normalized = key.toLowerCase();
+                // Preserve Array.find's first match when names differ only
+                // by case; candidate rows are never cached across mutations.
+                if (!rowKeyByName.has(normalized)) rowKeyByName.set(normalized, key);
+            }
+            const keyOf = (name) => rowKeyByName.get(name.toLowerCase());
 
             for (const col of table.columns) {
                 const k = keyOf(col.name);
                 const val = k ? row[k] : undefined;
-                // NOT NULL violation (PK implies NOT NULL)
-                if ((col.notNull || col.pk) && (val === null || val === undefined)) {
+                // Ordinary SQLite rowid tables allow NULL in text/composite
+                // PKs unless NOT NULL is explicit. STRICT/WITHOUT ROWID and
+                // INTEGER rowid aliases keep their required-key behavior.
+                const sqliteNullablePk = table.dialect === 'sqlite' && col.pk
+                    && !table.strict && !table.withoutRowid && !col.sqliteRowidAlias;
+                const required = col.pk && !sqliteNullablePk
+                    || col.notNull && !(sqliteNullablePk && col.pkImpliedNotNull);
+                if (required && (val === null || val === undefined)) {
                     warnings.push(`${rowLabel}: NOT NULL column "${col.name}" got NULL`);
                 }
             }
@@ -2859,17 +2886,12 @@ export function createSqlExecutor(options = {}) {
                 });
                 const anyNull = tuple.some((v) => v === null || v === undefined);
                 if (!anyNull) {
-                    const tupleKey = tuple.map((v) => String(v)).join('\u0001');
+                    const tupleKey = constraintTupleKey(tuple);
                     const dup = constraintIndexes?.pkKeys
                         ? constraintIndexes.pkKeys.has(tupleKey)
                         : table.rows.find((r) => {
                             if (r === row || r === ignoreRow) return false;
-                            const otherKey = pkCols
-                                .map((n) => {
-                                    const k = Object.keys(r).find((x) => x.toLowerCase() === n.toLowerCase());
-                                    return k ? String(r[k]) : 'undefined';
-                                })
-                                .join('\u0001');
+                            const otherKey = rowConstraintKey(r, pkCols);
                             return otherKey === tupleKey;
                         });
                     if (dup) {
@@ -3056,7 +3078,7 @@ export function createSqlExecutor(options = {}) {
 
         function isInitiallyDeferredForeignKey(table, foreignKey) {
             return Boolean(
-                table?.dialect === 'postgres' &&
+                (table?.dialect === 'postgres' || table?.dialect === 'sqlite') &&
                 transactionState &&
                 foreignKey?.deferrable &&
                 foreignKey?.initiallyDeferred,
@@ -3123,7 +3145,7 @@ export function createSqlExecutor(options = {}) {
             if (!isForeignKeyEnforcementEnabled()) return [];
             const errors = [];
             for (const foreignKey of table.foreignKeys || []) {
-                // PostgreSQL defers this class of FK until COMMIT. Keeping
+                // PostgreSQL and SQLite defer this class of FK until COMMIT. Keeping
                 // the row in the preview lets a later statement create its
                 // parent key, while commit-time validation still rejects any
                 // transaction that remains inconsistent.
@@ -3134,7 +3156,7 @@ export function createSqlExecutor(options = {}) {
         }
 
         function validateDeferredForeignKeysAtCommit() {
-            if (!isForeignKeyEnforcementEnabled() || dialectProfile.id !== 'postgres') return [];
+            if (!isForeignKeyEnforcementEnabled() || (dialectProfile.id !== 'postgres' && dialectProfile.id !== 'sqlite')) return [];
             const tableRows = new Map(Array.from(tables.values()).map((table) => [table, table.rows]));
             const errors = [];
             for (const table of tables.values()) {
@@ -3176,8 +3198,17 @@ export function createSqlExecutor(options = {}) {
 
         function normalizeSqliteRow(table, row) {
             if (table?.dialect !== 'sqlite') return;
+            // Callers supply fresh INSERT objects or materialized mutation
+            // candidates, so affinity only writes existing own data keys.
+            // Keep first case-insensitive matches, column/value evaluation
+            // order and empty-key handling while indexing those keys once.
+            const rowKeyByName = new Map();
+            for (const key of Object.keys(row)) {
+                const normalized = key.toLowerCase();
+                if (!rowKeyByName.has(normalized)) rowKeyByName.set(normalized, key);
+            }
             for (const column of table.columns) {
-                const key = Object.keys(row).find((candidate) => candidate.toLowerCase() === column.name.toLowerCase());
+                const key = rowKeyByName.get(column.name.toLowerCase());
                 if (!key || row[key] === null || row[key] === undefined) continue;
                 const type = String(column.type || '').toUpperCase();
                 if (/INT/.test(type)) {
@@ -3199,8 +3230,15 @@ export function createSqlExecutor(options = {}) {
         function validateSqliteStrictTypes(table, row, rowLabel) {
             if (table?.dialect !== 'sqlite' || !table.strict) return [];
             const warnings = [];
+            // This validation gets a fresh index after affinity normalization;
+            // no key or value cache survives this candidate or an execute call.
+            const rowKeyByName = new Map();
+            for (const key of Object.keys(row)) {
+                const normalized = key.toLowerCase();
+                if (!rowKeyByName.has(normalized)) rowKeyByName.set(normalized, key);
+            }
             for (const column of table.columns) {
-                const key = Object.keys(row).find((candidate) => candidate.toLowerCase() === column.name.toLowerCase());
+                const key = rowKeyByName.get(column.name.toLowerCase());
                 if (!key || row[key] === null || row[key] === undefined) continue;
 
                 const family = sqliteStrictTypeFamily(column.type);
@@ -3247,19 +3285,21 @@ export function createSqlExecutor(options = {}) {
         }
 
         function uniqueConstraintValueKey(table, value) {
-            // Use an unambiguous sentinel: a real string value such as
-            // "null" must never collide with SQL NULL in a SQL Server
-            // UNIQUE key. Other values retain the executor's existing
-            // string-comparison behavior.
-            if (table?.dialect === 'mssql' && (value === null || value === undefined)) return '\u0000NULL';
+            // SQL Server compares NULLs in UNIQUE keys. A JSON null token
+            // cannot collide with any quoted string, including control-byte
+            // sentinel text. Non-NULL values keep String comparison semantics.
+            if (table?.dialect === 'mssql') return JSON.stringify(value === null || value === undefined ? null : String(value));
             return String(value);
         }
 
         function constraintTupleKey(values, { includeNulls = false } = {}) {
             if (!includeNulls && values.some((value) => value === null || value === undefined)) return null;
-            return values.map((value) =>
-                value === null || value === undefined ? '\u0000NULL' : String(value),
-            ).join('\u0001');
+            // Encode boundaries rather than joining with a delimiter that a
+            // legitimate SQL string can contain. Normalize only to the same
+            // String values used by existing constraint comparisons.
+            return JSON.stringify(values.map((value) =>
+                value === null || value === undefined ? null : String(value),
+            ));
         }
 
         function rowConstraintKey(row, cols, { includeNulls = false } = {}) {
@@ -3312,9 +3352,9 @@ export function createSqlExecutor(options = {}) {
         // ── Foreign-key referential actions ────────────────────────────
         // DML must never leave a dangling key.  We stage delete actions over
         // the whole relation graph and only mutate the real tables once the
-        // plan is valid. `RESTRICT` and immediate `NO ACTION` are equivalent
-        // here; PostgreSQL's explicitly deferred NO ACTION is validated at
-        // COMMIT so a transaction may repair the relationship first.
+        // plan is valid. SQLite NO ACTION checks the final statement state;
+        // another cascade may delete the same child before that check.
+        // Explicitly deferred PostgreSQL/SQLite NO ACTION waits until COMMIT.
         function rowValue(row, columnName) {
             const key = Object.keys(row || {}).find((candidate) => candidate.toLowerCase() === String(columnName || '').toLowerCase());
             return key ? row[key] : undefined;
@@ -3381,6 +3421,7 @@ export function createSqlExecutor(options = {}) {
             const deletingByTable = new Map();
             const updatingRows = new Map();
             const errors = [];
+            const finalNoActionChecks = [];
 
             // With FK checks disabled, a database leaves existing child rows
             // untouched: it neither rejects the parent DELETE nor performs a
@@ -3415,9 +3456,17 @@ export function createSqlExecutor(options = {}) {
 
                         const action = referentialAction(foreignKey.onDelete);
                         if (action === 'NO ACTION' && isInitiallyDeferredForeignKey(childTable, foreignKey)) {
-                            // PostgreSQL permits this temporary dangling key
+                            // Deferred constraints permit this temporary dangling key
                             // until COMMIT, where validateDeferred… checks
                             // the final state of the transaction.
+                            continue;
+                        }
+                        if (action === 'NO ACTION' && parentTable.dialect === 'sqlite') {
+                            // Reserve the diagnostic's original declaration
+                            // position, then check surviving references after
+                            // every CASCADE / SET action has been staged.
+                            finalNoActionChecks.push({ index: errors.length, parentTable, childTable, foreignKey, childRows });
+                            errors.push(null);
                             continue;
                         }
                         if (action === 'CASCADE') {
@@ -3456,6 +3505,17 @@ export function createSqlExecutor(options = {}) {
                     .filter((row) => !isDeleting(candidateTable, row))
                     .map((row) => updatingRows.get(row)?.row || row),
             ]));
+            for (const check of finalNoActionChecks) {
+                const blockedRows = check.childRows.filter((row) => {
+                    if (isDeleting(check.childTable, row)) return false;
+                    return validateForeignKeyReference(check.childTable, updatingRows.get(row)?.row || row, '', check.foreignKey, {
+                        rows: finalRows.get(check.childTable), tableRows: finalRows,
+                    }).length > 0;
+                });
+                if (blockedRows.length > 0) {
+                    errors[check.index] = `DELETE FROM "${check.parentTable.name}": FOREIGN KEY (${check.foreignKey.columns.join(', ')}) in "${check.childTable.name}" prevents deleting ${blockedRows.length} referenced row(s) (NO ACTION)`;
+                }
+            }
             for (const [originalRow, update] of updatingRows) {
                 if (isDeleting(update.table, originalRow)) continue;
                 errors.push(...validateMutationRow(update.table, update.row, `ON DELETE ${update.action} "${update.table.name}"`, {
@@ -3465,7 +3525,7 @@ export function createSqlExecutor(options = {}) {
                 }));
             }
 
-            return { deletingByTable, updatingRows, errors };
+            return { deletingByTable, updatingRows, errors: errors.filter((error) => error !== null) };
         }
 
         function applyDeletePlan(plan) {
@@ -3486,8 +3546,8 @@ export function createSqlExecutor(options = {}) {
 
         // Stage every child-table effect of updating a referenced parent key.
         // The plan is recursive, so `parent → child → grandchild` cascades
-        // commit as one unit. PostgreSQL's explicitly deferred NO ACTION is
-        // the one exception: a transaction may repair it before COMMIT.
+        // commit as one unit. SQLite NO ACTION checks the complete statement;
+        // explicitly deferred PostgreSQL/SQLite rules wait until COMMIT.
         function planUpdateReferentialActions(rootTable, initialUpdates) {
             if (!isForeignKeyEnforcementEnabled()) {
                 return {
@@ -3503,6 +3563,7 @@ export function createSqlExecutor(options = {}) {
                 { table: rootTable, row },
             ]));
             const errors = [];
+            const finalNoActionChecks = [];
             const rowIds = new WeakMap();
             const processedTransitions = new Set();
             let nextRowId = 1;
@@ -3558,6 +3619,10 @@ export function createSqlExecutor(options = {}) {
                         if (action === 'NO ACTION' && isInitiallyDeferredForeignKey(childTable, foreignKey)) {
                             continue;
                         }
+                        if (action === 'NO ACTION' && parentChange.table.dialect === 'sqlite') {
+                            finalNoActionChecks.push({ parentTable: parentChange.table, childTable, foreignKey, affectedRows });
+                            continue;
+                        }
                         if (action !== 'CASCADE' && action !== 'SET NULL' && action !== 'SET DEFAULT') {
                             errors.push(`UPDATE "${parentChange.table.name}": FOREIGN KEY (${sourceColumns.join(', ')}) in "${childTable.name}" prevents updating ${affectedRows.length} referenced row(s) (${action})`);
                             continue;
@@ -3583,6 +3648,13 @@ export function createSqlExecutor(options = {}) {
 
             if (errors.length === 0) {
                 const finalRows = tableRows();
+                for (const { parentTable, childTable, foreignKey, affectedRows } of finalNoActionChecks) {
+                    const remaining = affectedRows.filter(originalRow => validateForeignKeyReference(
+                        childTable, currentRow(originalRow), '', foreignKey, { tableRows: finalRows },
+                    ).length > 0);
+                    if (remaining.length) errors.push(`UPDATE "${parentTable.name}": FOREIGN KEY (${foreignKey.columns.join(', ')}) in "${childTable.name}" prevents updating ${remaining.length} referenced row(s) (NO ACTION)`);
+                }
+                if (errors.length > 0) return { updates, errors };
                 for (const [, update] of updates) {
                     const rows = finalRows.get(update.table) || update.table.rows;
                     errors.push(...validateMutationRow(update.table, update.row, `UPDATE "${update.table.name}"`, {
@@ -3713,6 +3785,10 @@ export function createSqlExecutor(options = {}) {
             const stagedAutoInc = transactionalAutoIncrement ? cloneAutoIncrementState(table._autoInc) : table._autoInc;
             const insertErrors = [];
             const stagedRowObjects = () => stagedRows.map(({ row }) => row);
+            // Only implicit SQLite rowids inspect earlier rows. Delay this
+            // ordered snapshot so ordinary bulk INSERTs do not repeatedly
+            // copy every committed and staged row merely to advance counters.
+            const autoIncrementRows = () => [...table.rows, ...stagedRowObjects()];
 
             function insertValues(values, valueColumns = cols) {
                 if (!values) return;
@@ -3753,7 +3829,7 @@ export function createSqlExecutor(options = {}) {
                 normalizeSqliteRow(table, row);
                 // Resolve auto-increment / IDENTITY / SERIAL columns.
                 resolveAutoIncrement(table, row, atomicInsert ? {
-                    rows: [...table.rows, ...stagedRowObjects()],
+                    getRows: autoIncrementRows,
                     autoInc: stagedAutoInc,
                 } : undefined);
                 // Resolve UUID default columns (gen_random_uuid, NEWID, …).
@@ -3842,13 +3918,17 @@ export function createSqlExecutor(options = {}) {
         // aliases rowid and uses the current maximum rowid, allowing a deleted
         // maximum to be reused. That rule is enabled only by the SQLite
         // dialect profile.
-        function resolveAutoIncrement(table, row, { rows = table.rows, autoInc: autoIncState = table._autoInc } = {}) {
+        function resolveAutoIncrement(table, row, { rows = table.rows, getRows = null, autoInc: autoIncState = table._autoInc } = {}) {
+            let rowidRows = null;
             for (const col of table.columns) {
                 if (!col.sqliteRowidAlias || col.autoIncrement) continue;
                 const current = row[col.name];
                 if (current === null || current === undefined) {
                     let max = null;
-                    for (const existingRow of rows) {
+                    // Materialize at most once per candidate, retaining one
+                    // snapshot if an unusual model has multiple rowid aliases.
+                    if (rowidRows === null) rowidRows = getRows ? getRows() : rows;
+                    for (const existingRow of rowidRows) {
                         const value = Number(existingRow[col.name]);
                         if (Number.isFinite(value) && Number.isInteger(value) && (max === null || value > max)) max = value;
                     }
@@ -6188,14 +6268,19 @@ export function createSqlExecutor(options = {}) {
                 else {
                     const deferredErrors = validateDeferredForeignKeysAtCommit();
                     if (deferredErrors.length > 0) {
-                        // A deferred FK violation is reported by COMMIT, and
-                        // PostgreSQL does not retain the transaction's rows.
-                        // Restore the full snapshot so the preview cannot
-                        // expose data that a successful commit would reject.
                         deferredErrors.forEach((message) => log('error', message));
-                        restoreTransactionState(transactionState.base);
-                        transactionState = null;
-                        log('warning', 'COMMIT: deferred foreign-key validation failed and the transaction was rolled back');
+                        if (dialectProfile.id === 'sqlite') {
+                            // SQLite leaves the transaction and savepoints
+                            // open after a deferred COMMIT failure. A later
+                            // statement can repair the key or roll back.
+                            log('warning', 'COMMIT: deferred foreign-key validation failed; the SQLite transaction remains open');
+                        } else {
+                            // PostgreSQL does not retain an unsuccessful
+                            // transaction's rows; keep its rollback behavior.
+                            restoreTransactionState(transactionState.base);
+                            transactionState = null;
+                            log('warning', 'COMMIT: deferred foreign-key validation failed and the transaction was rolled back');
+                        }
                     } else {
                         transactionState = null;
                         log('success', 'Transaction committed');
@@ -6208,8 +6293,20 @@ export function createSqlExecutor(options = {}) {
             if (keyword === 'SAVEPOINT') {
                 const name = parseIdent();
                 if (!name) log('error', 'SAVEPOINT: missing name');
-                else if (!transactionState) log('error', `SAVEPOINT "${name}": no transaction is active`);
+                else if (!transactionState && dialectProfile.id !== 'sqlite') log('error', `SAVEPOINT "${name}": no transaction is active`);
                 else {
+                    // SQLite permits SAVEPOINT to start a transaction without
+                    // BEGIN. Only that outer mark owns the commit boundary;
+                    // releasing the final mark inside an explicit BEGIN must
+                    // leave its transaction active.
+                    if (!transactionState) {
+                        transactionState = {
+                            base: snapshotTransactionState(),
+                            savepoints: [],
+                            aborted: false,
+                            startedBySavepoint: true,
+                        };
+                    }
                     transactionState.savepoints.push({ name, snapshot: snapshotTransactionState() });
                     log('success', `Savepoint "${name}" created`);
                 }
@@ -6226,8 +6323,18 @@ export function createSqlExecutor(options = {}) {
                     const savepointIndex = latestSavepointIndex(name);
                     if (savepointIndex < 0) log('error', `RELEASE: savepoint "${name}" does not exist`);
                     else {
-                        transactionState.savepoints.splice(savepointIndex);
-                        log('success', `Savepoint "${name}" released`);
+                        const commitsTransaction = transactionState.startedBySavepoint && savepointIndex === 0;
+                        const deferredErrors = commitsTransaction ? validateDeferredForeignKeysAtCommit() : [];
+                        if (deferredErrors.length > 0) {
+                            // Like a failed COMMIT, failed outer RELEASE keeps
+                            // all marks available for repair or ROLLBACK TO.
+                            deferredErrors.forEach((message) => log('error', message));
+                            log('warning', `RELEASE "${name}": deferred foreign-key validation failed; the SQLite transaction remains open`);
+                        } else {
+                            if (commitsTransaction) transactionState = null;
+                            else transactionState.savepoints.splice(savepointIndex);
+                            log('success', `Savepoint "${name}" released`);
+                        }
                     }
                 }
                 consumeTransactionTerminator();

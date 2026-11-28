@@ -22,12 +22,17 @@ function normalizeSql(value) {
     return typeof value === 'string' ? value : '';
 }
 
-function countLines(value) {
-    const sql = normalizeSql(value);
+// Editing one file preserves the other tab objects. Verify the text too for
+// callers that reuse a tab object, and release entries when tabs are discarded.
+const tabLineCounts = new WeakMap();
+function countTabLines(tab, sql) {
+    const cached = tabLineCounts.get(tab);
+    if (cached?.sql === sql) return cached.count;
     let count = 1;
     for (let i = 0; i < sql.length; i += 1) {
         if (sql[i] === '\r' || (sql[i] === '\n' && sql[i - 1] !== '\r')) count += 1;
     }
+    tabLineCounts.set(tab, { sql, count });
     return count;
 }
 
@@ -182,17 +187,17 @@ export function buildCombinedSql(tabs) {
     const ranges = [];
     let sql = '';
     let nextStartLine = 1;
-    let hasWrittenContent = false;
+    let previousContent = '';
     const hasInactiveSql = safeTabs.some((tab) => tab?.isInactive && normalizeSql(tab?.sql).trim().length > 0);
 
     safeTabs.forEach((tab, index) => {
         const isInactive = Boolean(tab?.isInactive);
         const content = isInactive ? '' : normalizeSql(tab?.sql);
 
-        if (content.length > 0 && hasWrittenContent) {
+        if (content.length > 0 && previousContent) {
             // A trailing CR joins the separator's first LF into one newline,
             // exactly as the tokenizer does; CRLF must never count twice.
-            nextStartLine += sql.endsWith('\r') ? 1 : 2;
+            nextStartLine += previousContent.endsWith('\r') ? 1 : 2;
             sql += '\n\n';
         }
 
@@ -201,10 +206,10 @@ export function buildCombinedSql(tabs) {
 
         if (content.length > 0) {
             sql += content;
-            hasWrittenContent = true;
+            previousContent = content;
         }
 
-        const lineCount = content.length > 0 ? countLines(content) : 0;
+        const lineCount = content.length > 0 ? countTabLines(tab, content) : 0;
         nextStartLine += Math.max(0, lineCount - 1);
         const end = sql.length;
         ranges.push({
@@ -221,7 +226,7 @@ export function buildCombinedSql(tabs) {
 
     // If every tab is inactive, keep a harmless placeholder in the global SQL
     // field so the file is visibly non-empty while no inactive SQL is parsed.
-    if (!hasWrittenContent && hasInactiveSql) {
+    if (!previousContent && hasInactiveSql) {
         sql = INACTIVE_TAB_PLACEHOLDER_SQL;
     }
 

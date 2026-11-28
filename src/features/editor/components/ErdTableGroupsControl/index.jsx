@@ -15,6 +15,16 @@ function newGroupId(groups) {
     return id;
 }
 
+function createGroupDraft(groups, tables, selectedTableNames, selectedTableName) {
+    const requested = new Set(selectedTableNames ?? [selectedTableName]);
+    return {
+        id: newGroupId(groups),
+        name: '',
+        color: GROUP_COLORS[groups.length % GROUP_COLORS.length],
+        tableNames: tables.filter(table => requested.has(table.name)).map(table => table.name),
+    };
+}
+
 export default function ErdTableGroupsControl({ controller }) {
     const [isOpen, setIsOpen] = useState(false);
     const [draft, setDraft] = useState(null);
@@ -51,13 +61,23 @@ export default function ErdTableGroupsControl({ controller }) {
         if (!request || handledRequestRef.current === request) return;
         handledRequestRef.current = request;
         if (disabled) return;
+        // Standalone visual designers can open this same group workflow from
+        // their sidebar. Ordinary SQL canvas edit requests keep their ID path.
+        if (request.create) {
+            if (groups.length >= 50 || !controller.tables.length) return;
+            setIsOpen(true);
+            setDraft(createGroupDraft(groups, controller.tables, controller.selectedTableNames, controller.selectedTableName));
+            setSearch(''); setError('');
+            return;
+        }
+        if (request.id === null) { setIsOpen(true); setDraft(null); setError(''); return; }
         const group = groups.find((item) => item.id === request.id);
         if (!group) return;
         setIsOpen(true);
         setDraft({ ...group, tableNames: [...group.tableNames] });
         setSearch('');
         setError('');
-    }, [controller.editRequest, disabled, groups]);
+    }, [controller.editRequest, controller.tables, controller.selectedTableNames, controller.selectedTableName, disabled, groups]);
 
     useLayoutEffect(() => {
         if (!isOpen) return undefined;
@@ -162,7 +182,7 @@ export default function ErdTableGroupsControl({ controller }) {
                             <footer>{editing && <button className="erd-table-groups-ungroup" type="button" onClick={() => { if (controller.update(groups.filter((group) => group.id !== draft.id))) { setDraft(null); setError(''); } else setError('The canvas changed. Reopen Table groups and try again.'); }}><Ungroup size={13} aria-hidden="true" />Ungroup tables</button>}<button className="erd-table-groups-cancel" type="button" onClick={() => { setDraft(null); setError(''); }}>Cancel</button><button className="erd-table-groups-save" type="submit">{editing ? <Check size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}{editing ? 'Save group' : 'Create group'}</button></footer>
                         </form>
                     ) : (
-                        <><div className="erd-table-groups-body erd-table-groups-list">{groups.length ? groups.map((group) => <button key={group.id} type="button" onClick={() => editGroup(group)}><span className="erd-table-groups-list-icon" style={{ '--group-color': group.color || GROUP_COLORS[0] }}><Group size={17} aria-hidden="true" /></span><span className="erd-table-groups-list-copy"><strong>{group.name}</strong><small>{group.tableNames.length} {group.tableNames.length === 1 ? 'table' : 'tables'}</small></span><ChevronRight size={14} className="erd-table-groups-chevron" aria-hidden="true" /></button>) : <div className="erd-table-groups-empty"><Group size={26} strokeWidth={1.5} aria-hidden="true" /><strong>Keep related tables together</strong><p>Create a group, then drag its canvas header to move the tables together.</p></div>}</div><footer><span>{groups.length}/50 groups</span><button className="erd-table-groups-save" type="button" disabled={groups.length >= 50 || controller.tables.length === 0} onClick={() => editGroup({ id: newGroupId(groups), name: '', color: GROUP_COLORS[groups.length % GROUP_COLORS.length], tableNames: available.has(controller.selectedTableName) ? [controller.selectedTableName] : [] })}><Plus size={14} aria-hidden="true" />New group</button></footer></>
+                        <><div className="erd-table-groups-body erd-table-groups-list">{groups.length ? groups.map((group) => <button key={group.id} type="button" onClick={() => editGroup(group)}><span className="erd-table-groups-list-icon" style={{ '--group-color': group.color || GROUP_COLORS[0] }}><Group size={17} aria-hidden="true" /></span><span className="erd-table-groups-list-copy"><strong>{group.name}</strong><small>{group.tableNames.length} {group.tableNames.length === 1 ? 'table' : 'tables'}</small></span><ChevronRight size={14} className="erd-table-groups-chevron" aria-hidden="true" /></button>) : <div className="erd-table-groups-empty"><Group size={26} strokeWidth={1.5} aria-hidden="true" /><strong>Keep related tables together</strong><p>Create a group, then drag its canvas header to move the tables together.</p></div>}</div><footer><span>{groups.length}/50 groups</span><button className="erd-table-groups-save" type="button" disabled={groups.length >= 50 || controller.tables.length === 0} onClick={() => editGroup(createGroupDraft(groups, controller.tables, controller.selectedTableNames, controller.selectedTableName))}><Plus size={14} aria-hidden="true" />New group</button></footer></>
                     )}
                 </section>, document.body,
             )}

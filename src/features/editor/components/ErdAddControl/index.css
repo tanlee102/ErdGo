@@ -1,0 +1,26 @@
+#erd-add-btn { position: relative; }
+#erd-add-btn > svg { display: block; margin: auto; fill: none; stroke: currentColor; }
+#erd-controls #erd-add-btn > .erd-add-chevron { position: absolute; inset-inline-end: 3px; bottom: 3px; width: 9px; height: 9px; flex: none; }
+.erd-add-menu { position: fixed; z-index: 2100; box-sizing: border-box; width: min(180px, calc(100vw - 16px)); max-height: calc(100dvh - 16px); border: 1px solid var(--action-border); border-radius: 6px; background: var(--panel-bg); color: var(--foreground); box-shadow: 0 8px 24px #0f172a26; font-family: var(--font-sans); }
+/* Scroll the contents, not the shell: its pointer must stay outside the border. */
+.erd-add-menu-items { box-sizing: border-box; max-height: calc(100dvh - 18px); padding: 5px; overflow-y: auto; overscroll-behavior: contain; border-radius: inherit; }
+.erd-add-menu::before, .erd-add-menu::after { content: ''; position: absolute; top: var(--erd-add-arrow-top, 50%); width: 0; height: 0; border-top: 8px solid transparent; border-bottom: 8px solid transparent; transform: translateY(-50%); pointer-events: none; }
+.erd-add-menu[data-placement='left']::before { right: -9px; border-left: 8px solid var(--action-border); }
+.erd-add-menu[data-placement='left']::after { right: -8px; border-left: 8px solid var(--panel-bg); }
+.erd-add-menu[data-placement='right']::before { left: -9px; border-right: 8px solid var(--action-border); }
+.erd-add-menu[data-placement='right']::after { left: -8px; border-right: 8px solid var(--panel-bg); }
+.erd-add-menu[data-placement='stacked']::before, .erd-add-menu[data-placement='stacked']::after { top: auto; left: var(--erd-add-arrow-left, 50%); border: 8px solid transparent; transform: translateX(-50%); }
+.erd-add-menu[data-placement='stacked'][data-stack-direction='below']::before { top: -17px; border-bottom-color: var(--action-border); }
+.erd-add-menu[data-placement='stacked'][data-stack-direction='below']::after { top: -16px; border-bottom-color: var(--panel-bg); }
+.erd-add-menu[data-placement='stacked'][data-stack-direction='above']::before { bottom: -17px; border-top-color: var(--action-border); }
+.erd-add-menu[data-placement='stacked'][data-stack-direction='above']::after { bottom: -16px; border-top-color: var(--panel-bg); }
+.erd-add-menu[data-placement='stacked'][data-stack-direction='none']::before, .erd-add-menu[data-placement='stacked'][data-stack-direction='none']::after { display: none; }
+.erd-add-menu-items > button { display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; min-height: 38px; padding: 8px 10px; border: 0; border-radius: 4px; text-align: start; color: inherit; background: transparent; font: 500 12px/1.4 var(--font-sans); cursor: pointer; }
+.erd-add-menu-items > button > svg { flex: 0 0 auto; color: var(--muted); }
+.erd-add-menu-items > button > span { min-width: 0; overflow-wrap: anywhere; }
+.erd-add-menu-items > button:hover:not(:disabled), .erd-add-menu-items > button:focus-visible { outline: none; background: color-mix(in srgb, var(--theme-color) 10%, var(--panel-bg)); }
+.erd-add-menu-items > button:focus-visible { box-shadow: inset 0 0 0 1px var(--focus-outline); }
+.erd-add-menu-items > button:disabled { opacity: .45; cursor: default; }
+.dark-theme .erd-add-menu { box-shadow: 0 8px 24px #0006; }
+@media (pointer: coarse) { .erd-add-menu-items > button { min-height: 44px; } }
+@media (forced-colors: active) { .erd-add-menu-items > button:focus-visible { outline: 1px solid Highlight; outline-offset: -2px; } }

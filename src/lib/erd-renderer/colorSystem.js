@@ -125,6 +125,12 @@ function rgbToHex({ r, g, b }) {
     return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+/** Seed the opaque native chooser without rewriting an existing saved color. */
+export function getTableCustomColorValue(color, fallbackColor) {
+    const rgb = parseCanvasColor(color) || parseCanvasColor(fallbackColor);
+    return rgb ? rgbToHex(rgb) : '#5983d0';
+}
+
 function mixCanvasColors(first, second, amount) {
     return {
         r: first.r * (1 - amount) + second.r * amount,

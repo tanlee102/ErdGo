@@ -382,14 +382,14 @@ export default function SqlTabsBar({
             <button
                 type="button"
                 className="sql-tabs-scroll sql-tabs-scroll-left"
-                aria-label="Scroll tabs left"
-                title="Scroll tabs left"
+                aria-label={'Scroll tabs left'}
+                title={'Scroll tabs left'}
                 disabled={disabled || !tabScrollState.canScrollLeft}
                 onClick={() => scrollTabs(-1)}
             >
                 <span aria-hidden="true">&lsaquo;</span>
             </button>
-            <div className="sql-tabs-viewport" role="tablist" aria-label="SQL tabs">
+            <div className="sql-tabs-viewport" role="tablist" aria-label={'SQL tabs'}>
                 <div className="sql-tabs-list" ref={tabsListRef}>
                     {tabs.map((tab) => {
                         const isActive = tab.id === activeTabId;
@@ -429,7 +429,7 @@ export default function SqlTabsBar({
                                 {isEditing ? (
                                     <input
                                         className="sql-tab-rename-input"
-                                        aria-label={`Rename ${tab.title}`}
+                                        aria-label={`${'Rename'} ${tab.title}`}
                                         value={editingTitle}
                                         autoFocus
                                         onFocus={(event) => event.currentTarget.select()}
@@ -470,7 +470,7 @@ export default function SqlTabsBar({
                                         {reviewMode && totalReviewChanges > 0 && <span className="sql-tab-review-count" aria-hidden="true">{pendingReviewChanges}</span>}
                                     </button>
                                 )}
-                                <button type="button" className="sql-tab-close" aria-label={`Close ${tab.title}`} title={`Close ${tab.title}`} disabled={!canRemove} onClick={() => onRemoveTab(tab.id)}>
+                                <button type="button" className="sql-tab-close" aria-label={`${'Close'} ${tab.title}`} title={`${'Close'} ${tab.title}`} disabled={!canRemove} onClick={() => onRemoveTab(tab.id)}>
                                     ×
                                 </button>
                             </div>
@@ -481,14 +481,14 @@ export default function SqlTabsBar({
             <button
                 type="button"
                 className="sql-tabs-scroll sql-tabs-scroll-right"
-                aria-label="Scroll tabs right"
-                title="Scroll tabs right"
+                aria-label={'Scroll tabs right'}
+                title={'Scroll tabs right'}
                 disabled={disabled || !tabScrollState.canScrollRight}
                 onClick={() => scrollTabs(1)}
             >
                 <span aria-hidden="true">&rsaquo;</span>
             </button>
-            <button type="button" className="sql-tab-add" aria-label="Add SQL tab" title="Add SQL tab" disabled={!canModifyTabs} onClick={onAddTab}>
+            <button type="button" className="sql-tab-add" aria-label={'Add SQL tab'} title={'Add SQL tab'} disabled={!canModifyTabs} onClick={onAddTab}>
                 <AddIcon />
             </button>
             {contextTab && (
@@ -501,26 +501,26 @@ export default function SqlTabsBar({
                     onContextMenu={(event) => event.preventDefault()}
                 >
                     <button type="button" role="menuitem" onClick={() => runContextAction(() => startRename(contextTab))}>
-                        Rename
+                        {'Rename'}
                     </button>
                     <button type="button" role="menuitem" onClick={() => runContextAction(() => onDuplicateTab?.(contextTab.id))}>
-                        Duplicate
+                        {'Duplicate'}
                     </button>
                     <button type="button" role="menuitemcheckbox" aria-checked={Boolean(contextTab.isInactive)} onClick={() => runContextAction(() => onToggleTabInactive?.(contextTab.id))}>
-                        {contextTab.isInactive ? 'Activate tab' : 'Make inactive'}
+                        {(contextTab.isInactive ? 'Activate tab' : 'Make inactive')}
                     </button>
                     <button type="button" role="menuitem" disabled={contextTabIndex <= 0} onClick={() => runContextAction(() => onMoveTab?.(contextTab.id, -1))}>
-                        Move left
+                        {'Move left'}
                     </button>
                     <button type="button" role="menuitem" disabled={contextTabIndex < 0 || contextTabIndex >= tabs.length - 1} onClick={() => runContextAction(() => onMoveTab?.(contextTab.id, 1))}>
-                        Move right
+                        {'Move right'}
                     </button>
                     <div className="sql-tab-context-divider" role="separator" />
                     <button type="button" role="menuitem" disabled={!canRemove} onClick={() => runContextAction(() => onRemoveTab(contextTab.id))}>
-                        Close
+                        {'Close'}
                     </button>
                     <button type="button" role="menuitem" disabled={tabs.length <= 1} onClick={() => runContextAction(() => onCloseOtherTabs?.(contextTab.id))}>
-                        Close others
+                        {'Close others'}
                     </button>
                 </div>
             )}

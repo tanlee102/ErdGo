@@ -6,7 +6,7 @@ import { FILE_NAME_MAX_LENGTH, FILE_NAME_MIN_LENGTH, SQL_MAX_LENGTH, SQL_MIN_LEN
 import { cloneIfPopulatedObject, deepEqual } from '@/utils/objectUtils';
 import { saveLocalDocument } from '@/features/files/lib/localFileStore';
 
-export function useSaveLogic({ index, documentKey = index, isLoading = false, isNewFile, setIsNewFile, fileName, originalData, setOriginalData, setHasUnsavedChanges, erdContextRef, setErdContextVersion }) {
+export function useSaveLogic({ index, documentKey = index, isLoading = false, isNewFile, setIsNewFile, fileName, originalData, setOriginalData, setHasUnsavedChanges, erdContextRef, setErdContextVersion, onCreatedFile }) {
     const { sqlInput } = useContext(RootLayoutContext);
     const { notifyError, notifySuccess, notifyWarning } = useNotifications();
     const [isSaving, setIsSaving] = useState(false);
@@ -76,14 +76,17 @@ export function useSaveLogic({ index, documentKey = index, isLoading = false, is
             setHasUnsavedChanges(hasChangedDuringSave(saved.sql, saved.name, saved.context));
             setErdContextVersion((version) => version + 1);
             notifySuccess('Diagram saved in this browser.', { title: 'Saved locally' });
-            if (isNewFile) navigate(`/e/${saved.id}`, { replace: true });
+            if (isNewFile) {
+                onCreatedFile?.(saved.id);
+                navigate(`/e/${saved.id}`, { replace: true });
+            }
         } catch (error) {
             notifyError(error.message || 'An unexpected error occurred', { title: 'Save failed' });
         } finally {
             isSavingRef.current = false;
             setIsSaving(false);
         }
-    }, [saveTarget, erdContextRef, hasChangedDuringSave, index, isNewFile, navigate, notifyError, notifySuccess, notifyWarning, originalData, setErdContextVersion, setHasUnsavedChanges, setIsNewFile, setOriginalData]);
+    }, [saveTarget, erdContextRef, onCreatedFile, hasChangedDuringSave, index, isNewFile, navigate, notifyError, notifySuccess, notifyWarning, originalData, setErdContextVersion, setHasUnsavedChanges, setIsNewFile, setOriginalData]);
 
     return { saveOrUpdate, isSaving };
 }

@@ -2,12 +2,17 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import deferredRuntime from './scripts/deferred-runtime.js';
 import codeEditorRuntime from './scripts/code-editor-runtime.js';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
-    plugins: [react({ include: '**/*.{jsx,js}' }), codeEditorRuntime()],
+    plugins: [react({ include: '**/*.{jsx,js}' }), codeEditorRuntime(), deferredRuntime({
+        name: 'gemini-transport',
+        manifestPath: 'src/features/editor/components/ChatInput/geminiTransportUrl.js',
+        entryPath: 'src/features/editor/components/ChatInput/material.js',
+    })],
     resolve: { alias: { '@': path.resolve(projectRoot, './src') } },
     server: { port: 3000, strictPort: true },
     build: {
@@ -24,7 +29,7 @@ export default defineConfig({
                     if (id.includes('monaco-editor') || id.includes('@monaco-editor')) return 'vendor-monaco';
                     if (id.includes('/node_modules/react/') || id.includes('react-dom') || id.includes('react-router')) return 'vendor-react';
                     if (id.includes('elkjs')) return 'vendor-elkjs';
-                    if (id.includes('react-markdown') || id.includes('@google/genai')) return 'vendor-ai';
+                    if (id.includes('react-markdown')) return 'vendor-ai';
                     if (id.includes('sql-formatter')) return 'vendor-utils';
                     return undefined;
                 },

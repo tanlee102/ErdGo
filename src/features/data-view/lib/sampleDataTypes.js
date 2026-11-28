@@ -4,11 +4,12 @@ export function normalizeSampleValue(value, column, dialect) {
     const type = column.type.toUpperCase().trim();
     const fail = message => { throw new Error(`${column.name}: ${message}`); };
     if (column.isEnum) return value;
-    if (/^(BOOL(?:EAN)?|BIT(?:\s*\(1\))?)$/.test(type)) {
+    if (/^BOOL(?:EAN)?$/.test(type) || dialect === 'mssql' && type === 'BIT' || dialect === 'mysql' && /^BIT(?:\s*\(\s*1\s*\))?$/.test(type)) {
         if ([true, 1, '1', 'true', 'TRUE'].includes(value)) return true;
         if ([false, 0, '0', 'false', 'FALSE'].includes(value)) return false;
         fail('choose a Boolean generator or values true/false.');
     }
+    if (/^(?:BIT|VARBIT)\b/.test(type)) fail('bit strings need native SQL literals. Use a database default or edit this field in SQL.');
     if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT(?:EGER)?|BIGINT|INT[248]|SERIAL|BIGSERIAL|SMALLSERIAL)\b/.test(type)) {
         const number = Number(value);
         const bits = /TINYINT/.test(type) ? 8 : /SMALLINT|INT2|SMALLSERIAL/.test(type) ? 16 : /MEDIUMINT/.test(type) ? 24 : /BIGINT|INT8|BIGSERIAL/.test(type) ? 53 : 32;
@@ -55,8 +56,22 @@ export function normalizeSampleValue(value, column, dialect) {
         const date = text.slice(0, 10);
         if (dateOnly && !/^\d{4}-\d{2}-\d{2}$/.test(text)) fail('use a date in YYYY-MM-DD format.');
         if (!timeOnly && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date)) fail('choose a date generator or a valid ISO date.');
+        // Validate the separator too: slicing the time at index 11 previously
+        // accepted malformed custom values such as 2025-01-02X12:34:56.
+        if (!dateOnly && !timeOnly && !/^[ T]$/.test(text[10] || '')) fail('separate the date and time with a space or T.');
         const time = timeOnly ? text : text.slice(11);
         if (!dateOnly && !/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/.test(time)) fail('choose a time or date-and-time generator with valid hours, minutes and seconds.');
+        const zone = time.match(/[+-](\d{2}):(\d{2})$/);
+        if (zone) {
+            const hours = Number(zone[1]), minutes = Number(zone[2]);
+            // Native limits differ: PostgreSQL accepts hour parts through 15;
+            // SQL Server DATETIMEOFFSET is bounded inclusively at ±14:00.
+            // https://doxygen.postgresql.org/datatype_2timestamp_8h.html
+            // https://learn.microsoft.com/sql/t-sql/data-types/datetimeoffset-transact-sql
+            const sqlServerOffset = /^DATETIMEOFFSET\b/.test(type);
+            const maximum = sqlServerOffset ? 14 : dialect === 'postgres' ? 15 : 23;
+            if (minutes > 59 || hours > maximum || sqlServerOffset && hours === 14 && minutes !== 0) fail('the time zone offset is outside the supported range for this type.');
+        }
         return text;
     }
     if (/^(INET|CIDR)$/.test(type)) {

@@ -2,7 +2,7 @@
 #table-groups-btn > svg { width: 20px; height: 20px; flex: none; display: block; }
 
 .erd-table-groups {
-    --group-popup-surface: var(--button-bg);
+    --group-popup-surface: var(--panel-bg);
     position: fixed;
     z-index: 2100;
     box-sizing: border-box;

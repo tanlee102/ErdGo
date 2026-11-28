@@ -5,16 +5,21 @@ import ErdTopControls from '../ErdTopControls';
 
 import './index.css';
 
-export default function ErdPanel({ splitter, erdRendering, toggleTheme, viewMode = 'erd', onViewModeChange, showTableOwnerLabels = false, onShowTableOwnerLabelsChange, dataContent, queryContent }) {
+export default function ErdPanel({ splitter, erdRendering, toggleTheme, workspaceKey = '', viewMode = 'erd', onViewModeChange, showTableOwnerLabels = false, onShowTableOwnerLabelsChange, dataContent, queryContent, onAddTable, readOnly = false }) {
     const isDataView = viewMode === 'data';
     const isQueryView = viewMode === 'query';
     const isErdView = viewMode === 'erd';
-    const [isMinimapOpen, setIsMinimapOpen] = useState(false);
+    const [localMinimapOpen, setLocalMinimapOpen] = useState(false);
+    // SQL's renderer owner saves the preference. Standalone panels keep their
+    // existing local toggle; runtime visibility still depends on the active view.
+    const hasSavedMinimap = typeof erdRendering?.setMinimapOpen === 'function';
+    const isMinimapOpen = hasSavedMinimap ? erdRendering.minimapOpen === true : localMinimapOpen;
+    const setIsMinimapOpen = hasSavedMinimap ? erdRendering.setMinimapOpen : setLocalMinimapOpen;
     const [mountedViews, setMountedViews] = useState(() => ({
         data: isDataView,
         query: isQueryView,
     }));
-    const [retainedDataContent, setRetainedDataContent] = useState(dataContent);
+    const [retainedData, setRetainedData] = useState({ workspaceKey, content: dataContent });
     const [showRenderProgress, setShowRenderProgress] = useState(false);
     const isRendering = erdRendering?.isRendering === true;
     // Fast paints need no flashing status. A slow fetch/layout gets compact
@@ -42,12 +47,13 @@ export default function ErdPanel({ splitter, erdRendering, toggleTheme, viewMode
 
     // EditorPage intentionally stops materializing Data View while ERD alone is
     // active. Keep the last rendered child so that optimization does not tear
-    // down the hidden TableViewer and its local interaction state.
+    // down the hidden TableViewer and its local interaction state. A document
+    // replacement revokes retained drafts/save handlers even in ERD-only mode.
     useEffect(() => {
         if (dataContent != null) {
-            setRetainedDataContent(dataContent);
+            setRetainedData({ workspaceKey, content: dataContent });
         }
-    }, [dataContent]);
+    }, [dataContent, workspaceKey]);
 
     // The canvas runtime should render its minimap only while the ERD surface is visible.
     useEffect(() => {
@@ -58,7 +64,7 @@ export default function ErdPanel({ splitter, erdRendering, toggleTheme, viewMode
         <div className="erd-panel" style={splitter.getPanelStyle(false)}>
             <div id="erd-container" aria-busy={isRendering || undefined} style={!isErdView ? { position: 'absolute', visibility: 'hidden', pointerEvents: 'none' } : undefined}>
                 <canvas id="erd-canvas"></canvas>
-                <ErdControls erdRendering={erdRendering} showTableOwnerLabels={showTableOwnerLabels} onShowTableOwnerLabelsChange={onShowTableOwnerLabelsChange} />
+                <ErdControls erdRendering={erdRendering} showTableOwnerLabels={showTableOwnerLabels} onShowTableOwnerLabelsChange={onShowTableOwnerLabelsChange} onAddTable={onAddTable} readOnly={readOnly} />
                 <aside id="erd-minimap" className={`erd-minimap ${isMinimapOpen && isErdView ? 'is-open' : ''}`} aria-hidden={!isMinimapOpen || !isErdView}>
                     <canvas
                         id="erd-minimap-canvas"
@@ -77,7 +83,7 @@ export default function ErdPanel({ splitter, erdRendering, toggleTheme, viewMode
 
             {(mountedViews.data || isDataView) && (
                 <div className="erd-data-view" hidden={!isDataView} aria-hidden={!isDataView}>
-                    {dataContent ?? retainedDataContent}
+                    {dataContent ?? (retainedData.workspaceKey === workspaceKey ? retainedData.content : null)}
                 </div>
             )}
             {(mountedViews.query || isQueryView) && (

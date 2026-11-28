@@ -68,6 +68,21 @@ function moveItem(items, fromIndex, toIndex) {
     return nextItems;
 }
 
+// Focus and titles are cosmetic. SQL, tab order and inactive membership define
+// the executable workspace against which a Data edit was validated.
+function dataWorkspacesMatch(left, right) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length
+        && left.every((tab, index) => tab.id === right[index].id && tab.sql === right[index].sql && Boolean(tab.isInactive) === Boolean(right[index].isInactive));
+}
+
+function restoreDataEditTabs(snapshot, currentTabs) {
+    const currentById = new Map(currentTabs.map((tab) => [tab.id, tab]));
+    return snapshot.map((tab) => ({ ...tab, ...(currentById.get(tab.id) || {}), sql: tab.sql, isInactive: tab.isInactive }));
+}
+
+const DATA_EDIT_STALE_MESSAGE = 'The SQL workspace changed. Your draft is still available; review the current data and try again.';
+const DATA_EDIT_HISTORY_LIMIT = 100;
+
 function getWorkspaceIdentifierOptions(tabs) {
     const combinedSql = buildCombinedSql(tabs).sql;
     if (!combinedSql.trim()) return {};
@@ -148,17 +163,48 @@ function createSavedTabsSnapshot(savedSql, savedContext, currentTabs = []) {
  * so older editor, renderer, save, and AI paths can continue reading the same
  * root value.
  */
-export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, savedContext, erdContextRef, onContextChange, isLoading = false }) {
+export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, savedContext, erdContextRef, onContextChange, isLoading = false, dataGridAccessKey = null }) {
     const [tabs, setTabs] = useState(() => createSingleSqlTab(sqlInput || ''));
     const [savedTabsSnapshot, setSavedTabsSnapshot] = useState(() => tabs);
     const [activeTabId, setActiveTabId] = useState(() => getFirstTabId(tabs));
     const [hydrationVersion, setHydrationVersion] = useState(0);
+    const [hydratedLoadVersion, setHydratedLoadVersion] = useState(null);
+    const [dataGridHistoryState, setDataGridHistoryState] = useState({ canUndo: false, canRedo: false });
 
     const tabsRef = useRef(tabs);
     const activeTabIdRef = useRef(activeTabId);
-    const lastCombinedSqlRef = useRef(buildCombinedSql(tabs).sql);
+    const combinedSql = useMemo(() => buildCombinedSql(tabs).sql, [tabs]);
+    const lastCombinedSqlRef = useRef(combinedSql);
     const manualCommitVersionRef = useRef(0);
     const renderManualCommitVersion = manualCommitVersionRef.current;
+    const dataWorkspaceVersionRef = useRef(0);
+    const dataGridAliveRef = useRef(true);
+    const dataGridReadyRef = useRef(!isLoading);
+    const dataGridLifetimeRef = useRef(0);
+    const dataGridHistoryRef = useRef({ past: [], future: [], managed: null });
+
+    const publishDataGridHistory = useCallback(() => {
+        const { past, future } = dataGridHistoryRef.current;
+        setDataGridHistoryState({ canUndo: past.length > 0, canRedo: future.length > 0 });
+    }, []);
+
+    useLayoutEffect(() => {
+        dataGridAliveRef.current = true;
+        return () => {
+            dataGridAliveRef.current = false;
+            dataGridLifetimeRef.current += 1;
+        };
+    }, []);
+
+    useLayoutEffect(() => {
+        // Loading/access replacement revokes pending validation even when the
+        // destination eventually hydrates identical SQL (including A -> B -> A).
+        dataGridReadyRef.current = !isLoading;
+        dataGridLifetimeRef.current += 1;
+        dataWorkspaceVersionRef.current += 1;
+        dataGridHistoryRef.current = { past: [], future: [], managed: null };
+        publishDataGridHistory();
+    }, [dataGridAccessKey, isLoading, loadVersion, publishDataGridHistory]);
 
     // Hydration, commitTabs and activateTab update refs before state. Mirroring
     // older render state in passive effects can overwrite those newer writes,
@@ -185,6 +231,18 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
             const safeTabs = Array.isArray(nextTabs) && nextTabs.length > 0 ? nextTabs : createSingleSqlTab('');
             const nextActiveId = options.activeTabId || (safeTabs.some((tab) => tab.id === activeTabIdRef.current) ? activeTabIdRef.current : getFirstTabId(safeTabs));
             const combined = buildCombinedSql(safeTabs).sql;
+            if (!dataWorkspacesMatch(safeTabs, tabsRef.current)) {
+                dataWorkspaceVersionRef.current += 1;
+                if (!options.dataGridHistory) {
+                    // A new SQL action ends the grid's Undo chain. An unchanged
+                    // trailing managed tab may still receive the next edit.
+                    const previous = dataGridHistoryRef.current.managed;
+                    const lastTab = safeTabs.at(-1);
+                    const managed = previous && lastTab?.id === previous.id && lastTab.sql === previous.sql && !lastTab.isInactive ? previous : null;
+                    dataGridHistoryRef.current = { past: [], future: [], managed };
+                    publishDataGridHistory();
+                }
+            }
 
             // Central write path for tabs. Keep refs in lock-step with React
             // state so immediate follow-up actions (AI accept, save, ERD redraw)
@@ -211,7 +269,7 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
 
             return combined;
         },
-        [onContextChange, setSqlInput, syncContext],
+        [onContextChange, publishDataGridHistory, setSqlInput, syncContext],
     );
     const commitTabsRef = useRef(commitTabs);
     useEffect(() => {
@@ -228,6 +286,10 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
         const combined = buildCombinedSql(nextTabs).sql;
         const nextActiveId = getActiveSqlTabIdFromContext(savedContext, nextTabs) || getFirstTabId(nextTabs);
 
+        dataWorkspaceVersionRef.current += 1;
+        dataGridHistoryRef.current = { past: [], future: [], managed: null };
+        publishDataGridHistory();
+
         tabsRef.current = nextTabs;
         activeTabIdRef.current = nextActiveId;
         lastCombinedSqlRef.current = combined;
@@ -236,6 +298,7 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
         setSavedTabsSnapshot(nextTabs);
         setActiveTabId(nextActiveId);
         setHydrationVersion((version) => version + 1);
+        setHydratedLoadVersion(loadVersion);
         // Hydration mirrors persisted state. Do not write context here, or old
         // single-document files would become dirty immediately after loading.
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -269,14 +332,12 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
 
     const activeTab = useMemo(() => tabs.find((tab) => tab.id === activeTabId) || tabs[0] || createSingleSqlTab('')[0], [activeTabId, tabs]);
 
-    const combinedSql = useMemo(() => buildCombinedSql(tabs).sql, [tabs]);
-
     const dialectDetection = useMemo(() => detectEditorSqlDialect(activeTab.sql, combinedSql), [activeTab.sql, combinedSql]);
     // Global Add Table stays mounted while hidden. Read current refs when it
     // opens so switching tabs also refreshes its default without a SQL edit.
     const getSqlDialectDetection = useCallback(() => {
         const focusedTab = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current);
-        return detectEditorSqlDialect(focusedTab?.sql || '', buildCombinedSql(tabsRef.current).sql);
+        return detectEditorSqlDialect(focusedTab?.sql || '', lastCombinedSqlRef.current);
     }, []);
 
     const getAddTableContext = useCallback(() => {
@@ -455,6 +516,7 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
             syncContext: true,
             notifyContextChanged: true,
         });
+        return nextTab;
     }, [commitTabs]);
 
     const importSqlFiles = useCallback(
@@ -489,15 +551,81 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
         [commitTabs],
     );
 
+    const getDataWorkspaceRevision = useCallback(() => JSON.stringify([canvasLoadVersionRef.current, dataWorkspaceVersionRef.current]), []);
     const getSampleDataContext = useCallback(() => ({
-        sql: buildCombinedSql(tabsRef.current).sql,
-        revision: JSON.stringify([canvasLoadVersionRef.current, tabsRef.current.map(tab => [tab.id, tab.sql, tab.isInactive === true])]),
-    }), []);
+        sql: lastCombinedSqlRef.current,
+        revision: getDataWorkspaceRevision(),
+    }), [getDataWorkspaceRevision]);
+
+    const applyDataGridEdit = useCallback(async (request, expectedRevision) => {
+        const context = getSampleDataContext();
+        const lifetime = dataGridLifetimeRef.current;
+        const isCurrent = () => dataGridAliveRef.current && dataGridReadyRef.current
+            && dataGridLifetimeRef.current === lifetime && getDataWorkspaceRevision() === expectedRevision;
+        if (!expectedRevision || context.revision !== expectedRevision || !isCurrent()) return { ok: false, message: DATA_EDIT_STALE_MESSAGE };
+
+        let result;
+        try {
+            // The SQL runtime stays off ordinary editor startup. Validation is
+            // against the exact combined SQL snapshot, never an inactive draft.
+            const { prepareDataGridEdit } = await import('@/features/data-view/lib/dataGridEdits');
+            if (!isCurrent()) return { ok: false, message: DATA_EDIT_STALE_MESSAGE };
+            result = await prepareDataGridEdit({ ...request, sql: context.sql });
+        } catch {
+            return { ok: false, message: isCurrent() ? 'The data edit could not be prepared. Try again.' : DATA_EDIT_STALE_MESSAGE };
+        }
+        if (!isCurrent()) return { ok: false, message: DATA_EDIT_STALE_MESSAGE };
+        if (!result?.ok) return { ok: false, message: result?.message || 'The data edit could not be applied.' };
+        const addition = typeof result.sql === 'string' ? result.sql.trim() : '';
+        if (!addition) return { ok: false, message: 'There are no data changes to apply.' };
+
+        const beforeTabs = tabsRef.current;
+        const history = dataGridHistoryRef.current;
+        const lastTab = beforeTabs.at(-1);
+        const append = history.managed && lastTab?.id === history.managed.id && lastTab.sql === history.managed.sql && !lastTab.isInactive;
+        const editedTab = append
+            ? { ...lastTab, sql: `${lastTab.sql}\n\n${addition}` }
+            : createSqlTab({ title: getUniqueImportedTitle(new Set(beforeTabs.map((tab) => tab.title.trim().toLowerCase())), 'Data edits'), sql: addition });
+        const afterTabs = append ? [...beforeTabs.slice(0, -1), editedTab] : [...beforeTabs, editedTab];
+        const managed = { id: editedTab.id, sql: editedTab.sql };
+        const entry = { beforeTabs, afterTabs, beforeManaged: history.managed, afterManaged: managed };
+        commitTabs(afterTabs, { dataGridHistory: true, syncContext: true, notifyContextChanged: true });
+        dataGridHistoryRef.current = { past: [...history.past, entry].slice(-DATA_EDIT_HISTORY_LIMIT), future: [], managed };
+        publishDataGridHistory();
+        return { ok: true, rowCount: result.rowCount, revision: getDataWorkspaceRevision() };
+    }, [commitTabs, getDataWorkspaceRevision, getSampleDataContext, publishDataGridHistory]);
+
+    const restoreDataGridEdit = useCallback((direction) => {
+        const history = dataGridHistoryRef.current;
+        const undoing = direction === 'undo';
+        const stack = undoing ? history.past : history.future;
+        const entry = stack.at(-1);
+        const expectedTabs = undoing ? entry?.afterTabs : entry?.beforeTabs;
+        if (!dataGridAliveRef.current || !dataGridReadyRef.current || !entry
+            || !dataWorkspacesMatch(tabsRef.current, expectedTabs)) {
+            return { ok: false, message: 'This data edit can no longer be undone or redone because the SQL workspace changed.' };
+        }
+        const currentTabs = tabsRef.current;
+        const nextTabs = restoreDataEditTabs(undoing ? entry.beforeTabs : entry.afterTabs, currentTabs);
+        const updatedEntry = undoing ? { ...entry, afterTabs: currentTabs } : { ...entry, beforeTabs: currentTabs };
+        commitTabs(nextTabs, { dataGridHistory: true, syncContext: true, notifyContextChanged: true });
+        dataGridHistoryRef.current = {
+            past: undoing ? history.past.slice(0, -1) : [...history.past, updatedEntry],
+            future: undoing ? [...history.future, updatedEntry] : history.future.slice(0, -1),
+            managed: undoing ? entry.beforeManaged : entry.afterManaged,
+        };
+        publishDataGridHistory();
+        return { ok: true, revision: getDataWorkspaceRevision() };
+    }, [commitTabs, getDataWorkspaceRevision, publishDataGridHistory]);
+
+    const undoDataGridEdit = useCallback(() => restoreDataGridEdit('undo'), [restoreDataGridEdit]);
+    const redoDataGridEdit = useCallback(() => restoreDataGridEdit('redo'), [restoreDataGridEdit]);
 
     const insertSampleDataTab = useCallback((sql, expectedRevision) => {
         // A generated fixture belongs to the exact committed workspace that
-        // supplied its keys. Never apply it to changed SQL or a reloaded file.
-        if (!expectedRevision || getSampleDataContext().revision !== expectedRevision) {
+        // supplied its keys and a live, ready owner. A late completion must
+        // never write root SQL after navigation or during a replacement load.
+        if (!dataGridAliveRef.current || !dataGridReadyRef.current || !expectedRevision || getSampleDataContext().revision !== expectedRevision) {
             return { ok: false, message: 'The SQL workspace changed. Close the generator and open it again to generate fresh data.' };
         }
         if (typeof sql !== 'string' || !sql.trim()) return { ok: false, message: 'Generate a preview before inserting data.' };
@@ -712,6 +840,7 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
     );
 
     const getActiveDiagnostics = useCallback((errors) => mapDiagnosticsToActiveSqlTab(errors, tabsRef.current, activeTabIdRef.current), []);
+    const getTabs = useCallback(() => tabsRef.current, []);
 
     const getAllDiagnostics = useCallback((errors) => mapDiagnosticsToSqlTabs(errors, tabsRef.current), []);
 
@@ -763,6 +892,8 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
         activeTab,
         activeSql: activeTab?.sql || '',
         hydrationVersion,
+        hydratedLoadVersion,
+        getTabs,
         combinedSql,
         dialectDetection,
         getSqlDialectDetection,
@@ -780,6 +911,11 @@ export function useSqlTabs({ sqlInput, setSqlInput, loadVersion, savedSql, saved
         addTab,
         importSqlFiles,
         getSampleDataContext,
+        applyDataGridEdit,
+        undoDataGridEdit,
+        redoDataGridEdit,
+        canUndoDataGridEdit: dataGridHistoryState.canUndo,
+        canRedoDataGridEdit: dataGridHistoryState.canRedo,
         insertSampleDataTab,
         removeTab,
         duplicateTab,

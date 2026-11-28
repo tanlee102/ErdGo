@@ -4,10 +4,10 @@ import { sqlToErdSchema } from '@/lib/erdJsonSchema';
 import { identifierPartsFromText } from '@/lib/sqlIdentifierIdentity';
 import { detectSqlDialectProfile } from '@/lib/sqlDialectProfiles';
 import { tokenize } from '@/lib/parse-ast/tokenize';
-import { inferSampleGenerator } from './sampleDataGenerators';
+import { inferSampleGenerator } from './sampleDataInference';
 import { inferSampleNullability } from './sampleDataNullability';
 
-export { SAMPLE_DATA_LIMITS } from './sampleDataGenerators';
+export { SAMPLE_DATA_LIMITS } from './sampleDataLimits';
 
 function quoteName(value, dialect) {
     if (dialect === 'mysql') return '`' + String(value).replace(/`/g, '``') + '`';
@@ -17,6 +17,32 @@ function quoteName(value, dialect) {
 
 const findTable = (tables, name) => [...tables.values()].find(table => table.name.toLowerCase() === String(name).toLowerCase());
 const expressionSql = expression => typeof expression === 'string' ? expression : (expression || []).map(token => token.raw || token.value).join(' ');
+const postgresSampleBuiltinTypes = Object.freeze({
+    uuid: 'UUID', bool: 'BOOLEAN', json: 'JSON', jsonb: 'JSONB',
+    int2: 'INT2', int4: 'INT4', int8: 'INT8', numeric: 'NUMERIC',
+    float4: 'REAL', float8: 'DOUBLE PRECISION', money: 'MONEY',
+    timestamp: 'TIMESTAMP', timestamptz: 'TIMESTAMPTZ',
+});
+
+function sampleInferenceType(column, sourceColumn, requestedDialect) {
+    if (!['auto', 'postgres'].includes(requestedDialect)) return column.type;
+    // Legacy inference recognized these qualified builtins through substring
+    // matches. Resolve only their exact native identities, retaining raw quoted
+    // case and lexer-owned comments; custom schemas/types remain untouched.
+    const declaration = sourceColumn?.declaredTypeSql || column.type;
+    if (!declaration.includes('.')) return column.type;
+    const { tokens } = tokenize(declaration, { skipComments: true });
+    const name = token => {
+        if (!token || !['IDENT', 'KW'].includes(token.type)) return null;
+        if (token.raw.startsWith('"')) return token.value;
+        return /^[A-Za-z_][A-Za-z0-9_$]*$/.test(token.raw) ? token.value.toLowerCase() : null;
+    };
+    if (name(tokens[0]) !== 'pg_catalog' || tokens[1]?.value !== '.' || tokens[3]?.value === '.') return column.type;
+    const builtin = name(tokens[2]);
+    // Only inference sees the scalar family. Original precision, timezone and
+    // array syntax still governs generation/validation and emitted SQL.
+    return Object.hasOwn(postgresSampleBuiltinTypes, builtin) ? postgresSampleBuiltinTypes[builtin] : column.type;
+}
 
 function namespaceChanges(sql) {
     const { tokens } = tokenize(sql);
@@ -39,6 +65,15 @@ function columnHints(table, column) {
     const escaped = column.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const field = `(?:"${escaped}"|\u0060${escaped}\u0060|\\[${escaped}\\]|\\b${escaped}\\b)`;
     const expressions = [column.check, ...(table.checks || []).map(check => check.expression)].filter(Boolean);
+    // Preserve strictness instead of inventing a universal 0.01/1 step. The
+    // value generator intersects these bounds with the actual numeric grid.
+    const bound = (key, value, exclusive = false) => {
+        const old = hints[key];
+        const tighter = old == null || (key === 'min' ? value > old : value < old);
+        if (tighter) { hints[key] = value; hints[`${key}Exclusive`] = exclusive; }
+        else if (value === old && exclusive) hints[`${key}Exclusive`] = true;
+    };
+    const number = '[+-]?\\s*(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
     for (const expression of expressions) {
         const sql = expressionSql(expression);
         // Disjunctions do not imply an individual bound. The executor remains
@@ -51,13 +86,12 @@ function columnHints(table, column) {
                 hints.choices = tokens.filter(token => token.value !== ',').map(token => token.type === 'NUMBER' ? Number(token.value) : token.value);
             }
         }
-        const between = sql.match(new RegExp(`${field}\\s+BETWEEN\\s+(-?\\s*\\d+(?:\\.\\d+)?)\\s+AND\\s+(-?\\s*\\d+(?:\\.\\d+)?)`, 'i'));
-        if (between) { hints.min = Number(between[1].replace(/\s/g, '')); hints.max = Number(between[2].replace(/\s/g, '')); }
-        for (const match of sql.matchAll(new RegExp(`${field}\\s*(>=|<=|>|<|=)\\s*(-?\\s*\\d+(?:\\.\\d+)?)`, 'gi'))) {
+        const between = sql.match(new RegExp(`${field}\\s+BETWEEN\\s+(${number})\\s+AND\\s+(${number})`, 'i'));
+        if (between) { bound('min', Number(between[1].replace(/\s/g, ''))); bound('max', Number(between[2].replace(/\s/g, ''))); }
+        for (const match of sql.matchAll(new RegExp(`${field}\\s*(>=|<=|>|<|=)\\s*(${number})`, 'gi'))) {
             const value = Number(match[2].replace(/\s/g, ''));
-            const step = /INT|SERIAL/.test(column.type.toUpperCase()) ? 1 : 0.01;
-            if (match[1].startsWith('>') || match[1] === '=') hints.min = Math.max(hints.min ?? -Infinity, value + (match[1] === '>' ? step : 0));
-            if (match[1].startsWith('<') || match[1] === '=') hints.max = Math.min(hints.max ?? Infinity, value - (match[1] === '<' ? step : 0));
+            if (match[1].startsWith('>') || match[1] === '=') bound('min', value, match[1] === '>');
+            if (match[1].startsWith('<') || match[1] === '=') bound('max', value, match[1] === '<');
         }
     }
     return hints;
@@ -100,7 +134,8 @@ export function prepareSampleSchema(sql, requestedDialect = 'auto') {
             const sourceColumn = source.columns.find(item => item.name.toLowerCase() === column.name.toLowerCase());
             const quoted = sourceColumn?.nameParts?.[0]?.quoted;
             const sqlColumnName = dialect === 'postgres' && !quoted ? column.name.toLowerCase() : column.name;
-            return { ...column, sqlColumnName, hints, suggested: hints.choices?.length ? 'choice' : inferSampleGenerator(column) };
+            const semanticColumn = { ...column, tableName: table.name, dialect, ...(table.checks?.length ? { temporalConstrained: true } : {}) };
+            return { ...semanticColumn, sqlColumnName, hints, suggested: hints.choices?.length ? 'choice' : inferSampleGenerator({ ...semanticColumn, type: sampleInferenceType(column, sourceColumn, requestedDialect) }) };
         });
         // An implicit renderer namespace is not the database's connection
         // context. Preserve unqualified declarations (including temp tables)

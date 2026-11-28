@@ -1,0 +1,25 @@
+/* Accessible note controls follow the camera; empty overlay space stays transparent to input. */
+.erd-sticky-notes { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; font-family: var(--font-sans); }
+.erd-sticky-notes *, .erd-sticky-notes *::before, .erd-sticky-notes *::after { box-sizing: border-box; }
+.erd-sticky-note { position: absolute; display: flex; flex-direction: column; box-sizing: border-box; border-radius: 4px; background: var(--sticky-note-color); color: #383222; box-shadow: 0 3px 10px #00000025; transform-origin: 0 0; pointer-events: auto; font-family: var(--font-sans); }
+.erd-sticky-note:focus-within { box-shadow: 0 0 0 1px #76633380, 0 3px 10px #00000025; }
+.erd-sticky-note-heading { display: flex; flex: 0 0 28px; align-items: center; padding: 2px 4px; gap: 4px; }
+.erd-sticky-note .erd-sticky-note-heading button, .erd-sticky-note .erd-sticky-note-colors button, .erd-sticky-note .erd-sticky-note-resize { display: grid; place-items: center; box-sizing: border-box; min-width: 0; min-height: 0; padding: 0; border: 0; color: #383222; background: transparent; cursor: pointer; }
+.erd-sticky-note-heading .erd-sticky-note-move { flex: 1; height: 24px; justify-content: start; padding-inline: 5px; opacity: .65; font: 600 10px var(--font-sans); text-align: start; cursor: grab; touch-action: none; }
+.erd-sticky-note-move:active { cursor: grabbing; }
+.erd-sticky-note .erd-sticky-note-delete { width: 24px; height: 24px; flex-shrink: 0; border-radius: 3px; font-size: 19px; line-height: 1; }
+.erd-sticky-note-delete:hover { background: #0000000e; }
+.erd-sticky-notes .erd-sticky-note textarea { flex: 1; display: block; box-sizing: border-box; min-width: 0; min-height: 0; width: calc(100% - 20px); margin: 6px 10px 0; padding: 0; border: 0; border-radius: 0; outline: none; box-shadow: none; background: transparent; color: #383222; font: 12px/18px var(--font-sans); resize: none; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: thin; scrollbar-color: #66552d55 transparent; user-select: text; }
+.erd-sticky-notes .erd-sticky-note textarea::placeholder { color: #625436; opacity: .7; }
+.erd-sticky-notes .erd-sticky-note textarea:focus { outline: none; box-shadow: none; border: 0; }
+.erd-sticky-note-footer { display: flex; flex: 0 0 22px; align-items: center; justify-content: space-between; padding: 0 4px; }
+.erd-sticky-note-colors { display: flex; gap: 1px; opacity: 0; visibility: hidden; }
+.erd-sticky-note:hover .erd-sticky-note-colors, .erd-sticky-note:focus-within .erd-sticky-note-colors { opacity: 1; visibility: visible; }
+.erd-sticky-note-colors button { width: 22px; height: 22px; }
+.erd-sticky-note-colors button::before { content: ''; width: 10px; height: 10px; border: 1px solid #38322250; border-radius: 50%; background: var(--sticky-swatch-color); }
+.erd-sticky-note-colors button[aria-pressed='true']::before { outline: 1px solid #383222; outline-offset: 2px; }
+.erd-sticky-note .erd-sticky-note-resize { width: 22px; height: 22px; margin-inline-start: auto; font: 15px/1 monospace; opacity: .6; cursor: nwse-resize; touch-action: none; }
+.erd-sticky-note button:focus-visible { outline: 1px solid #383222; outline-offset: -1px; }
+.erd-sticky-note[data-readonly='true'] .erd-sticky-note-heading { padding-inline: 10px; font-size: 10px; opacity: .6; }
+@media (pointer: coarse) { .erd-sticky-note-colors { opacity: 1; visibility: visible; } .erd-sticky-note .erd-sticky-note-heading button { min-height: 28px; } }
+@media (forced-colors: active) { .erd-sticky-note { border: 1px solid CanvasText; background: Canvas; color: CanvasText; } .erd-sticky-notes .erd-sticky-note textarea, .erd-sticky-note .erd-sticky-note-heading button { color: CanvasText; } }

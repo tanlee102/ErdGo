@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
+import SqlDiagnosticHelp from '@/components/SqlDiagnosticHelp';
+import { getSqlDiagnosticHelp } from '@/lib/sqlDiagnosticHelp';
 
 const DIAGNOSTIC_CATEGORY_LABELS = {
     relation_dropped_non_unique_target: 'Non-unique FK target',
@@ -53,6 +55,7 @@ function getLocationLabel(error) {
 
 export default function ParseErrorsDisplay({ parseErrors, setParseErrors, onDiagnosticJump, onDismissDiagnostic, canDismiss = true }) {
     const [isCollapsed, setIsCollapsed] = useState(false);
+    const helpIdPrefix = useId();
 
     if (!parseErrors || parseErrors.length === 0) return null;
 
@@ -124,7 +127,7 @@ export default function ParseErrorsDisplay({ parseErrors, setParseErrors, onDiag
 
             {!isCollapsed && (
                 <div id="sql-diagnostics-list" className="parse-errors-body">
-                    {groups.map((group) => (
+                    {groups.map((group, groupIndex) => (
                         <div className="parse-error-group" key={group.category}>
                             <div className="parse-error-group-title">
                                 <span>{group.category}</span>
@@ -133,6 +136,7 @@ export default function ParseErrorsDisplay({ parseErrors, setParseErrors, onDiag
                             {group.items.map((error, index) => {
                                 const locationLabel = getLocationLabel(error);
                                 const isJumpable = Boolean(getDiagnosticLine(error));
+                                const helpId = getSqlDiagnosticHelp(error) ? `${helpIdPrefix}-${groupIndex}-${index}` : undefined;
 
                                 return (
                                     <div key={error.id ?? `${group.category}-${index}-${error.message}`} className={`parse-error-item ${error.severity === 'warning' ? 'warning-item' : 'error-item'}`}>
@@ -145,6 +149,7 @@ export default function ParseErrorsDisplay({ parseErrors, setParseErrors, onDiag
                                             style={{ cursor: isJumpable ? 'pointer' : 'default' }}
                                             title={isJumpable ? `Click to go to ${locationLabel.toLowerCase()}` : ''}
                                             aria-label={isJumpable ? `${locationLabel}: ${error.message}` : undefined}
+                                            aria-describedby={helpId}
                                         >
                                             <div className="diagnostic-meta">
                                                 <span className={`diagnostic-severity-pill ${error.severity === 'warning' ? 'warning-pill' : 'error-pill'}`}>{error.severity === 'warning' ? 'Warning' : 'Error'}</span>
@@ -152,6 +157,7 @@ export default function ParseErrorsDisplay({ parseErrors, setParseErrors, onDiag
                                                 {locationLabel ? <span className="diagnostic-location">{locationLabel}</span> : null}
                                             </div>
                                             <span className="error-message diagnostic-message">{error.message}</span>
+                                            <SqlDiagnosticHelp diagnostic={error} id={helpId} />
                                         </div>
 
                                         {canDismiss && (

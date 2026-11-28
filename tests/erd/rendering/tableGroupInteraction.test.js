@@ -76,4 +76,14 @@ describe('table group pointer lifetime', () => {
         expect(tables[0]).toMatchObject({ x: 100, y: 100 });
         expect(onCommit).not.toHaveBeenCalled();
     });
+
+    it('a revoked group gesture leaves release available to the next control', () => {
+        pointer(canvas, 'pointerdown', 200, 10);
+        const nextControl = document.createElement('button'), nextInput = vi.fn();
+        document.body.append(nextControl); nextControl.addEventListener('pointerup', nextInput);
+        try {
+            active = false; pointer(nextControl, 'pointerup', 300, 280);
+            expect(nextInput).toHaveBeenCalledOnce(); expect(onCommit).not.toHaveBeenCalled(); expect(onEdit).not.toHaveBeenCalled();
+        } finally { nextControl.remove(); }
+    });
 });
