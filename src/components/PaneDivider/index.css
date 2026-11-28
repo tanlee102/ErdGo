@@ -1,0 +1,7 @@
+/* A slim full-width hit area separates panes without adding another toolbar. */
+.pane-divider { position: relative; height: 8px; flex: 0 0 8px; cursor: row-resize; touch-action: none; background: var(--panel-bg); }
+.pane-divider::before { content: ''; position: absolute; left: 0; right: 0; top: 3px; height: 1px; background: var(--border); }
+.pane-divider::after { content: ''; position: absolute; left: calc(50% - 13px); top: 2px; width: 26px; height: 3px; border-radius: 2px; background: var(--muted); opacity: .6; }
+.pane-divider:hover::before, .pane-divider:focus-visible::before, .pane-divider[data-dragging]::before { background: var(--theme-color); }
+.pane-divider:hover::after, .pane-divider:focus-visible::after, .pane-divider[data-dragging]::after { background: var(--theme-color); opacity: 1; }
+.pane-divider:focus-visible { outline: 1px solid var(--theme-color); outline-offset: -1px; }

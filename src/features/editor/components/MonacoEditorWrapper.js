@@ -1,15 +1,16 @@
-import { useContext, useEffect, useLayoutEffect, useRef } from 'react';
-import { format as formatSQL } from 'sql-formatter';
+import { useContext, useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react';
+import { formatDialect, mysql } from 'sql-formatter';
 import { ThemeContext } from '@/contexts/ThemeContext';
 import { monacoOptions } from '@/config/monacoOptions';
 import { languageConfiguration } from '@/config/languageConfiguration';
+import { getSqlDiagnosticHelp } from '@/lib/sqlDiagnosticHelp';
 import { findCreateTableMatchInSql } from '../lib/sqlTabs';
 import { renderDiffBlocks } from '../lib/renderDiffBlocks';
 import MonacoEditor from '@/components/CodeEditor';
 
 // 📐 SQL Format config - synced with monacoOptions
 const sqlFormatConfig = {
-    language: 'mysql',
+    dialect: mysql,
     tabWidth: monacoOptions.tabSize || 2, // Taken from monacoOptions
     useTabs: !monacoOptions.insertSpaces, // false = use spaces
     keywordCase: 'upper',
@@ -129,7 +130,7 @@ export function restoreEditorViewState(editor, savedState) {
     return true;
 }
 
-export default function MonacoEditorWrapper({ sqlInput, setSqlInput, editorPath = 'sql-editor.sql', modelReloadKey = 0, setIsEditorReady, showAiSuggestions, currentlyProcessingAi, displayData, handleAcceptBlock, handleRejectBlock, parseErrors, onRegisterAiReviewViewStateCapture }) {
+export default function MonacoEditorWrapper({ sqlInput, setSqlInput, editorPath = 'sql-editor.sql', modelReloadKey = 0, setIsEditorReady, showAiSuggestions, currentlyProcessingAi, displayData, handleAcceptBlock, handleRejectBlock, parseErrors, onRegisterAiReviewViewStateCapture, fileActionsRef, wordWrap = false }) {
     const { theme } = useContext(ThemeContext);
     const editorRef = useRef(null);
     const monacoRef = useRef(null);
@@ -145,6 +146,19 @@ export default function MonacoEditorWrapper({ sqlInput, setSqlInput, editorPath 
     const wasReviewingRef = useRef(showAiSuggestions);
     const currentCode = showAiSuggestions ? displayData?.code : sqlInput;
     const modelPath = showAiSuggestions ? `${editorPath}.ai-review` : editorPath;
+
+    // This handle reads the live widget; no global editor search can target Query
+    // or a disposed model while switching tabs or hydrating a different file.
+    useImperativeHandle(fileActionsRef, () => ({
+        findReplace() {
+            const editor = editorRef.current;
+            if (!editor?.getModel?.() || !editor.getDomNode?.()?.isConnected || showAiSuggestionsRef.current) return false;
+            const action = editor.getAction('editor.action.startFindReplaceAction');
+            if (!action) return false;
+            editor.focus(); action.run();
+            return true;
+        },
+    }), []);
 
     useEffect(() => {
         showAiSuggestionsRef.current = showAiSuggestions;
@@ -214,7 +228,7 @@ export default function MonacoEditorWrapper({ sqlInput, setSqlInput, editorPath 
                 if (!text?.trim()) return [];
 
                 try {
-                    const formatted = formatSQL(text, sqlFormatConfig);
+                    const formatted = formatDialect(text, sqlFormatConfig);
 
                     return [
                         {
@@ -374,13 +388,14 @@ export default function MonacoEditorWrapper({ sqlInput, setSqlInput, editorPath 
                     const lineLength = lineContent?.length || 0;
                     // Underline from column to end of line, or at least 10 characters
                     const columnEnd = Math.max(columnStart + 1, lineLength + 1);
+                    const help = getSqlDiagnosticHelp(err);
 
                     return {
                         severity:
                             err.severity === 'error'
                                 ? monaco.MarkerSeverity.Error // 🔴 Red
                                 : monaco.MarkerSeverity.Warning, // 🟡 Yellow
-                        message: err.message,
+                        message: help ? `${err.message}\n\nTry this: ${help}` : err.message,
                         startLineNumber: lineNumber,
                         startColumn: columnStart,
                         endLineNumber: lineNumber,
@@ -460,6 +475,7 @@ export default function MonacoEditorWrapper({ sqlInput, setSqlInput, editorPath 
                 theme={theme === 'dark' ? 'vs-dark' : 'vs'}
                 options={{
                     ...monacoOptions,
+                    wordWrap: wordWrap ? 'on' : 'off',
                     readOnly: showAiSuggestions || currentlyProcessingAi,
                     glyphMargin: true,
                 }}

@@ -1,21 +1,26 @@
+import { formatMessage } from '@/utils/formatMessage';
 /** ERD-side controls for schema actions, viewport operations, colors, and inferred relationships. */
 import { useContext, useRef } from 'react';
 import { RootLayoutContext } from '@/contexts/RootLayoutContext';
+import { SlidersHorizontal } from 'lucide-react';
 
 import FitScreenIcon from '@/icons/FitScreenIcon';
 import ColorPickerIcon from '@/icons/ColorPickerIcon';
 import TrashIcon from '@/icons/TrashIcon';
 import FullConnectIcon from '@/icons/FullConnectIcon';
 import AddSquareIcon from '@/icons/AddSquareIcon';
-import ListIcon from '@/icons/ListIcon';
+import SearchIcon from '@/icons/SearchIcon';
 import AutoColorOnlyIcon from '@/icons/AutoColorOnlyIcon';
 import RelationshipSuggestionsPanel from './RelationshipSuggestionsPanel';
 import ErdControlHelp from './ErdControlHelp';
 import ErdTableGroupsControl from './ErdTableGroupsControl';
+import ErdAddControl from './ErdAddControl';
+import ErdTableActionOptions from './ErdTableActionOptions';
 
-export default function ErdControls({ erdRendering, showTableOwnerLabels = false, onShowTableOwnerLabelsChange, canEditSchema = true }) {
+export default function ErdControls({ erdRendering, showTableOwnerLabels = false, onShowTableOwnerLabelsChange, onAddTable, readOnly = false }) {
     const { setDisplayModalAddTable } = useContext(RootLayoutContext);
     const erdHealthButtonRef = useRef(null);
+    const tableActionsEnabled = Boolean(erdRendering.tableActions);
     const relationshipInference = erdRendering?.relationshipInference;
     const schemaQuality = relationshipInference?.schemaQuality;
     const hasSchemaScore = Number.isInteger(schemaQuality?.score) && schemaQuality.score > 0;
@@ -25,6 +30,15 @@ export default function ErdControls({ erdRendering, showTableOwnerLabels = false
 
     return (
         <ErdControlHelp id="erd-controls">
+            {erdRendering.stickyNotes ? <div className="erd-zoom-controls" role="group" aria-label={'Zoom Out / Zoom In'}>
+                <button className="erd-btn" id="zoom-out" type="button" aria-label="Zoom Out" data-erd-help="Zoom out to see more tables">−</button>
+                <output id="erd-zoom-percentage" aria-live="off" />
+                <button className="erd-btn" id="zoom-in" type="button" aria-label="Zoom In" data-erd-help="Zoom in for a closer look">+</button>
+                <span className="erd-zoom-divider" aria-hidden="true" />
+                <button className="erd-btn" id="fit-btn" type="button" aria-label="Fit to Screen" data-erd-help="Fit the whole diagram on screen">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5M9 9 3 3m12 6 6-6m-6 12 6 6M9 15l-6 6" /></svg>
+                </button>
+            </div> : <>
             <button className="erd-btn" id="zoom-in" aria-label="Zoom In" data-erd-help="Zoom in for a closer look">
                 +
             </button>
@@ -35,6 +49,79 @@ export default function ErdControls({ erdRendering, showTableOwnerLabels = false
             <button className="erd-btn" id="fit-btn" aria-label="Fit to Screen" data-erd-help="Fit the whole diagram on screen">
                 <FitScreenIcon />
             </button>
+            </>}
+
+            <div className="erd-control-popover">
+                <button className="erd-btn" id="table-nav-btn" type="button" aria-label="Table Navigator" data-erd-help="Find and jump to a table" aria-haspopup="dialog" aria-controls="table-nav-popup" aria-expanded="false">
+                    <SearchIcon width="20px" height="20px" />
+                </button>
+                <div id="table-nav-popup" role="dialog" aria-label="Table navigator">
+                    <div className="table-nav-header">
+                        <svg className="table-nav-header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                            <line x1="3" y1="9" x2="21" y2="9" />
+                            <line x1="3" y1="15" x2="21" y2="15" />
+                            <line x1="9" y1="3" x2="9" y2="21" />
+                        </svg>
+                        <div className="table-nav-title">Tables</div>
+                        <div id="table-nav-count" className="table-nav-count" aria-live="polite" aria-atomic="true"></div>
+                    </div>
+                    <div className="table-nav-search-wrap">
+                        <svg className="table-nav-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                            <circle cx="11" cy="11" r="8" />
+                            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                        </svg>
+                        <input id="table-nav-search" type="text" aria-label="Search tables and columns" aria-controls="table-nav-list" placeholder="Search tables and columns" maxLength={256} spellCheck="false" autoComplete="off" />
+                        <button id="table-nav-clear" type="button" aria-label="Clear search" hidden>×</button>
+                    </div>
+                    <div id="table-nav-list" className="table-nav-list"></div>
+                </div>
+            </div>
+
+            {erdRendering.stickyNotes ? <ErdAddControl key={`${erdRendering.stickyNotes.documentKey}:${readOnly}`} notes={erdRendering.stickyNotes} onAddTable={onAddTable || (() => setDisplayModalAddTable(true))} readOnly={readOnly} /> : <button className="erd-btn" id="add-table-btn" aria-label="Add Table" data-erd-help="Add a new table to your schema" disabled={readOnly} onClick={onAddTable || (() => setDisplayModalAddTable(true))}>
+                <AddSquareIcon />
+            </button>}
+
+            <div className="erd-control-popover" id="color-control-popover">
+                <button className={`erd-btn${tableActionsEnabled ? ' erd-btn--toggle' : ''}`} id="color-btn" type="button" disabled={tableActionsEnabled} aria-label={tableActionsEnabled ? 'Table actions' : 'Color Picker'} data-erd-help={tableActionsEnabled ? 'Select a table to use its actions' : 'Set table and header text colors'} aria-haspopup="dialog" aria-controls="color-popup" aria-expanded="false">
+                    {tableActionsEnabled ? <SlidersHorizontal size={20} /> : <ColorPickerIcon />}
+                </button>
+                <div id="color-popup" role="dialog" aria-label={tableActionsEnabled ? 'Table actions' : 'Table appearance'}>
+                    <div className="color-popup-content">
+                        {tableActionsEnabled && <ErdTableActionOptions />}
+                        <div id="color-dot-row" className="color-dot-container"></div>
+                        <div className="color-text-section">
+                            <div className="color-swatch-section-label">Header + color badges</div>
+                            <div id="color-text-options" className="color-text-options" role="group" aria-label="Table header and table-colored badge text color">
+                                <button className="color-text-option" type="button" data-table-text-color="auto" aria-pressed="false" title="Choose text automatically for contrast">
+                                    Auto
+                                </button>
+                                <button className="color-text-option" type="button" data-table-text-color="white" aria-pressed="false" title="Use white header and table-colored badge text">
+                                    <span className="color-text-option-dot color-text-option-dot--white" aria-hidden="true" />
+                                    White
+                                </button>
+                                <button className="color-text-option" type="button" data-table-text-color="black" aria-pressed="false" title="Use black header and table-colored badge text">
+                                    <span className="color-text-option-dot color-text-option-dot--black" aria-hidden="true" />
+                                    Black
+                                </button>
+                            </div>
+                        </div>
+                        <div id="color-hex-row">
+                            <span>#</span>
+                            <input id="color-hex-input" aria-label="Custom table color hex" maxLength="6" spellCheck="false" autoComplete="off" />
+                            <label className="color-custom-option" title="Custom table color">
+                                <span>Custom</span>
+                                <input id="color-custom-input" type="color" aria-label="Custom table color" defaultValue="#5983d0" />
+                            </label>
+                        </div>
+                        {tableActionsEnabled && <div className="erd-table-actions-footer">
+                            <button id="delete-table-btn" type="button" disabled={readOnly} aria-label="Delete table"><TrashIcon /><span>Delete table</span></button>
+                        </div>}
+                    </div>
+                </div>
+            </div>
+
+            {erdRendering.tableGroups && <ErdTableGroupsControl key={erdRendering.tableGroups.documentKey} controller={erdRendering.tableGroups} />}
 
             <button
                 className={`erd-btn erd-btn--toggle ${erdRendering.fullConnect === true ? 'active' : ''}`}
@@ -49,7 +136,7 @@ export default function ErdControls({ erdRendering, showTableOwnerLabels = false
             </button>
 
             <div className="erd-control-popover">
-                <button className="erd-btn" id="layout-mode-btn" type="button" aria-label="Layout Mode: Left to Right" data-erd-help="Rearrange tables with an automatic layout" aria-haspopup="dialog" aria-controls="layout-popup" aria-expanded="false">
+                <button className="erd-btn" id="layout-mode-btn" type="button" aria-label={formatMessage('Layout Mode: {value0}', { value0: ['Left to Right', '(LR)'].join(' ') })} data-erd-help="Rearrange tables with an automatic layout" aria-haspopup="dialog" aria-controls="layout-popup" aria-expanded="false">
                     <span id="layout-mode-label">LR</span>
                 </button>
                 <div id="layout-popup" role="dialog" aria-label="Layout mode">
@@ -85,34 +172,6 @@ export default function ErdControls({ erdRendering, showTableOwnerLabels = false
                     </svg>
                 </button>
             )}
-
-            <div className="erd-control-popover">
-                <button className="erd-btn" id="table-nav-btn" type="button" aria-label="Table Navigator" data-erd-help="Find and jump to a table" aria-haspopup="dialog" aria-controls="table-nav-popup" aria-expanded="false">
-                    <ListIcon width="17px" height="17px" />
-                </button>
-                <div id="table-nav-popup" role="dialog" aria-label="Table navigator">
-                    <div className="table-nav-header">
-                        <svg className="table-nav-header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                            <line x1="3" y1="9" x2="21" y2="9" />
-                            <line x1="3" y1="15" x2="21" y2="15" />
-                            <line x1="9" y1="3" x2="9" y2="21" />
-                        </svg>
-                        <div className="table-nav-title">Tables</div>
-                        <div id="table-nav-count" className="table-nav-count"></div>
-                    </div>
-                    <div className="table-nav-search-wrap">
-                        <svg className="table-nav-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                            <circle cx="11" cy="11" r="8" />
-                            <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                        </svg>
-                        <input id="table-nav-search" type="text" placeholder="Search table..." spellCheck="false" autoComplete="off" />
-                    </div>
-                    <div id="table-nav-list" className="table-nav-list"></div>
-                </div>
-            </div>
-
-            {erdRendering.tableGroups && <ErdTableGroupsControl key={erdRendering.tableGroups.documentKey} controller={erdRendering.tableGroups} />}
 
             <div className="erd-control-popover">
                 <button className="erd-btn" id="auto-color-only-btn" type="button" aria-label="Table Colors" data-erd-help="Apply a palette or clear table colors" aria-haspopup="dialog" aria-controls="auto-color-popup" aria-expanded="false">
@@ -172,51 +231,16 @@ export default function ErdControls({ erdRendering, showTableOwnerLabels = false
                 </div>
             </div>
 
-            {canEditSchema && <button className="erd-btn" id="add-table-btn" aria-label="Add Table" data-erd-help="Add a new table to your schema" onClick={() => setDisplayModalAddTable(true)}>
-                <AddSquareIcon />
-            </button>}
-
-            <button className="erd-btn" id="clear-priority-btn" type="button" aria-label="Clear Starred Tables" data-erd-help="Remove stars from all tables" style={{ display: 'none' }}>
+            {!tableActionsEnabled && <button className="erd-btn" id="clear-priority-btn" type="button" aria-label="Clear Starred Tables" data-erd-help="Remove stars from all tables" style={{ display: 'none' }}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <path d="M12 3 14.65 8.38 20.6 9.24 16.3 13.43 17.31 19.36 12 16.57 6.69 19.36 7.7 13.43 3.4 9.24 9.35 8.38 12 3Z" />
                     <path d="M4 20 20 4" />
                 </svg>
-            </button>
-
-            {canEditSchema && <button className="erd-btn" id="delete-table-btn" aria-label="Delete Table" data-erd-help="Delete the selected table after confirmation">
-                <TrashIcon />
             </button>}
 
-            <div className="erd-control-popover" id="color-control-popover">
-                <button className="erd-btn" id="color-btn" type="button" aria-label="Color Picker" data-erd-help="Set table and header text colors" aria-haspopup="dialog" aria-controls="color-popup" aria-expanded="false">
-                    <ColorPickerIcon />
-                </button>
-                <div id="color-popup" role="dialog" aria-label="Table appearance">
-                    <div className="color-popup-content">
-                        <div id="color-dot-row" className="color-dot-container"></div>
-                        <div className="color-text-section">
-                            <div className="color-swatch-section-label">Header + color badges</div>
-                            <div id="color-text-options" className="color-text-options" role="group" aria-label="Table header and table-colored badge text color">
-                                <button className="color-text-option" type="button" data-table-text-color="auto" aria-pressed="false" title="Choose text automatically for contrast">
-                                    Auto
-                                </button>
-                                <button className="color-text-option" type="button" data-table-text-color="white" aria-pressed="false" title="Use white header and table-colored badge text">
-                                    <span className="color-text-option-dot color-text-option-dot--white" aria-hidden="true" />
-                                    White
-                                </button>
-                                <button className="color-text-option" type="button" data-table-text-color="black" aria-pressed="false" title="Use black header and table-colored badge text">
-                                    <span className="color-text-option-dot color-text-option-dot--black" aria-hidden="true" />
-                                    Black
-                                </button>
-                            </div>
-                        </div>
-                        <div id="color-hex-row">
-                            <span>#</span>
-                            <input id="color-hex-input" aria-label="Custom table color hex" maxLength="6" spellCheck="false" autoComplete="off" />
-                        </div>
-                    </div>
-                </div>
-            </div>
+            {!tableActionsEnabled && <button className="erd-btn" id="delete-table-btn" aria-label="Delete Table" data-erd-help="Delete the selected table after confirmation" disabled={readOnly}>
+                <TrashIcon />
+            </button>}
 
             {relationshipInference && (
                 <>

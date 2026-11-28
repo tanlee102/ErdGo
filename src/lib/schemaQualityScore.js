@@ -304,21 +304,58 @@ function cascadeCycleGroupKeys(groups) {
             from: String(group.relation?.to?.table || '').toLowerCase(),
             to: String(group.relation?.from?.table || '').toLowerCase(),
         }));
+    if (edges.length === 0) return new Set();
     const graph = new Map();
-    edges.forEach((edge) => {
+    const reverseGraph = new Map();
+    for (const edge of edges) {
         if (!graph.has(edge.from)) graph.set(edge.from, new Set());
+        if (!graph.has(edge.to)) graph.set(edge.to, new Set());
+        if (!reverseGraph.has(edge.from)) reverseGraph.set(edge.from, new Set());
+        if (!reverseGraph.has(edge.to)) reverseGraph.set(edge.to, new Set());
         graph.get(edge.from).add(edge.to);
-    });
-    const pathExists = (start, target, visited = new Set()) => {
-        if (start === target) return true;
-        if (visited.has(start)) return false;
-        visited.add(start);
-        for (const next of graph.get(start) || []) {
-            if (pathExists(next, target, visited)) return true;
+        reverseGraph.get(edge.to).add(edge.from);
+    }
+    // An edge belongs to a cycle exactly when its endpoints share a strongly
+    // connected component. Find components once rather than running a fresh
+    // reachability search for every cascade edge. Both DFS passes use explicit
+    // stacks so a long schema chain does not consume the JavaScript call stack.
+    const visited = new Set();
+    const order = [];
+    for (const node of graph.keys()) {
+        if (visited.has(node)) continue;
+        visited.add(node);
+        const stack = [{ node, neighbors: graph.get(node).values() }];
+        while (stack.length) {
+            const frame = stack[stack.length - 1];
+            const next = frame.neighbors.next();
+            if (next.done) {
+                order.push(frame.node);
+                stack.pop();
+            } else if (!visited.has(next.value)) {
+                visited.add(next.value);
+                stack.push({ node: next.value, neighbors: graph.get(next.value).values() });
+            }
         }
-        return false;
-    };
-    return new Set(edges.filter((edge) => pathExists(edge.to, edge.from)).map((edge) => edge.key));
+    }
+    const component = new Map();
+    let id = 0;
+    for (let i = order.length - 1; i >= 0; i--) {
+        const node = order[i];
+        if (component.has(node)) continue;
+        const stack = [node];
+        component.set(node, id);
+        while (stack.length) {
+            for (const next of reverseGraph.get(stack.pop())) {
+                if (component.has(next)) continue;
+                component.set(next, id);
+                stack.push(next);
+            }
+        }
+        id++;
+    }
+    // Keep the original edge/key order, including parallel groups and self-
+    // cascades. Component traversal order is never part of the score output.
+    return new Set(edges.filter((edge) => component.get(edge.from) === component.get(edge.to)).map((edge) => edge.key));
 }
 
 function scoreLabel(score, hasSchema) {

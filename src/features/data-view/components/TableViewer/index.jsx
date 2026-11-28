@@ -1,5 +1,10 @@
+import { formatMessage } from '@/utils/formatMessage';
 import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { buildTableCsvDownload } from '@/features/data-view/lib/exportTableData';
+import DataGrid from '../DataGrid';
+import PaneDivider from '@/components/PaneDivider';
+import usePaneSplit from '@/components/PaneDivider/usePaneSplit';
+import SqlDiagnosticHelp from '@/components/SqlDiagnosticHelp';
 import './index.css';
 
 function ChevronIcon({ expanded }) {
@@ -35,19 +40,6 @@ function DownloadIcon() {
             <path d="M12 15V3" />
         </svg>
     );
-}
-
-function CellValue({ value }) {
-    if (value === null || value === undefined) {
-        return <span className="tv-cell-null">NULL</span>;
-    }
-    if (typeof value === 'boolean') {
-        return <span className={`tv-cell-bool ${value ? 'tv-bool-true' : 'tv-bool-false'}`}>{String(value)}</span>;
-    }
-    if (typeof value === 'number') {
-        return <span className="tv-cell-number">{value}</span>;
-    }
-    return <span>{String(value)}</span>;
 }
 
 function EnumIcon() {
@@ -86,7 +78,34 @@ function describeIndexesForColumn(col, indexes) {
         .join(' • ');
 }
 
-export default function TableViewer({ tables, types, executionLog, getSampleDataContext, onInsertSampleData, sampleDataDisabledReason = '' }) {
+function naturalSchemaSize(element) {
+    const rows = element?.querySelector('.tv-schema-rows');
+    // scrollHeight grows to the user's expanded pane height even when its
+    // content is shorter. Reset must measure the actual rows independently.
+    const contentHeight = rows ? Array.from(rows.children).reduce((sum, row) => sum + row.getBoundingClientRect().height, 0) : 0;
+    return Math.min(240, contentHeight) + (element?.querySelector('.tv-section-head')?.offsetHeight || 30);
+}
+
+export default function TableViewer({ tables, types, executionLog = [], getSampleDataContext, onInsertSampleData, sampleDataDisabledReason = '',
+    onDataGridEdit, onUndoDataGridEdit, onRedoDataGridEdit, canUndoDataGridEdit, canRedoDataGridEdit,
+    dataGridDisabledReason = '', registerDataGridSave, onDataGridPendingChange, selectedTableName, onSelectTable,
+    getSqlDefinition, onGoToSqlDefinition, sqlDefinitionDisabledReason = '' }) {
+    const rootRef = useRef(null);
+    const detailRef = useRef(null);
+    const structureRef = useRef(null);
+    const gridSaveRef = useRef(null);
+    const importRequestRef = useRef(null);
+    const [ImportDialog, setImportDialog] = useState(null);
+    const [importSnapshot, setImportSnapshot] = useState(null);
+    const [importError, setImportError] = useState('');
+    const [importOpening, setImportOpening] = useState(false);
+    const registerGridSave = useCallback(callback => {
+        gridSaveRef.current = callback;
+        const unregister = registerDataGridSave?.(callback);
+        return () => { if (gridSaveRef.current === callback) gridSaveRef.current = null; unregister?.(); };
+    }, [registerDataGridSave]);
+    const flushGrid = async () => (await gridSaveRef.current?.())?.ok !== false;
+    useEffect(() => () => { importRequestRef.current = null; }, []);
     const [sampleSnapshot, setSampleSnapshot] = useState(null);
     const [SampleDataDialog, setSampleDataDialog] = useState(null);
     const [sampleOpening, setSampleOpening] = useState(false);
@@ -138,7 +157,7 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
         return Array.from(types.values()).filter((t) => !t.isInline);
     }, [types]);
 
-    const [activeTab, setActiveTab] = useState(0);
+    const [activeTab, setActiveTab] = useState(null);
     const [showLog, setShowLog] = useState(false);
     const [showTypes, setShowTypes] = useState(false);
     const [schemaOpen, setSchemaOpen] = useState(true);
@@ -146,8 +165,49 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
     const [isTabStripDragging, setIsTabStripDragging] = useState(false);
     const [edgeFade, setEdgeFade] = useState({ left: false, right: false });
 
-    const validIdx = activeTab < tableList.length ? activeTab : 0;
+    const preferredTable = selectedTableName === undefined ? activeTab : selectedTableName;
+    const validIdx = Math.max(0, tableList.findIndex(table => table.name === preferredTable));
     const activeTable = tableList[validIdx] || null;
+    // The editor owns CREATE provenance; Data never guesses a source location
+    // from its materialized table name or rewrites SQL to navigate there.
+    const sqlDefinition = useMemo(() => activeTable && getSqlDefinition?.(activeTable.name), [activeTable, getSqlDefinition]);
+    const canSplit = Boolean(activeTable && schemaOpen && dataOpen && !showLog && !showTypes);
+    const split = usePaneSplit({ containerRef: detailRef, scopeKey: 'data', defaultKey: JSON.stringify([activeTable?.name, activeTable?.columns.length]), enabled: canSplit, minFirst: 72,
+        defaultSize: () => naturalSchemaSize(structureRef.current) });
+    const gridColumns = useMemo(() => activeTable?.columns.map(column => ({ ...column, key: column.name, label: column.name, dialect: activeTable.dialect })) || [], [activeTable]);
+    const gridDisabledReason = dataGridDisabledReason || (activeTable?.isView ? 'Views are read-only. Edit rows in their source table.' : '');
+    useEffect(() => {
+        // A deferred dialog belongs to the table and SQL revision that opened it.
+        importRequestRef.current = null;
+        setImportOpening(false);
+        setImportError('');
+    }, [activeTable, dataGridDisabledReason]);
+    useEffect(() => {
+        if (!importOpening) return undefined;
+        const cancel = event => {
+            if (event.type === 'keydown' && event.key !== 'Escape') return;
+            if (event.type === 'keydown') { event.preventDefault(); event.stopPropagation(); }
+            importRequestRef.current = null;
+            setImportOpening(false);
+        };
+        window.addEventListener('keydown', cancel);
+        window.addEventListener('blur', cancel);
+        return () => { window.removeEventListener('keydown', cancel); window.removeEventListener('blur', cancel); };
+    }, [importOpening]);
+    const openImport = async () => {
+        if (!activeTable || gridDisabledReason || !onDataGridEdit || importRequestRef.current) return;
+        const snapshot = { table: activeTable, context: getSampleDataContext?.() };
+        setImportError('');
+        if (ImportDialog) { setImportSnapshot(snapshot); return; }
+        const request = {}; importRequestRef.current = request;
+        setImportOpening(true);
+        try {
+            const module = await import('../DataImportDialog');
+            if (importRequestRef.current !== request || !rootRef.current?.isConnected || rootRef.current.closest('[hidden], [aria-hidden="true"]')) return;
+            setImportDialog(() => module.default); setImportSnapshot(snapshot);
+        } catch { if (importRequestRef.current === request) setImportError('The import dialog could not open. Try again.'); }
+        finally { if (importRequestRef.current === request) { importRequestRef.current = null; setImportOpening(false); } }
+    };
 
     const toggleSchema = useCallback(() => setSchemaOpen((p) => !p), []);
     const toggleData = useCallback(() => setDataOpen((p) => !p), []);
@@ -367,7 +427,7 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                             <div />
                         </div>
                     </div>
-                    <h3>No Tables Yet</h3>
+                    <h3>{'No Tables Yet'}</h3>
                     <p>Write CREATE TABLE, INSERT, UPDATE, or DELETE on the left panel.</p>
                     <div className="tv-empty-code">
                         <code>CREATE TABLE</code>
@@ -394,7 +454,11 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
     const successCount = executionLog.filter((l) => l.type === 'success').length;
 
     return (
-        <div className="tv">
+        <div className="tv" ref={rootRef}>
+            {importSnapshot && ImportDialog && <ImportDialog table={importSnapshot.table} onClose={() => setImportSnapshot(null)} onApply={rows => {
+                if (gridDisabledReason) return { ok: false, message: gridDisabledReason };
+                return onDataGridEdit({ tableName: importSnapshot.table.name, action: 'import', rows }, importSnapshot.context?.revision);
+            }} />}
             {sampleSnapshot && SampleDataDialog &&
                 <SampleDataDialog sql={sampleSnapshot.sql} onClose={() => setSampleSnapshot(null)} onInsert={sql => {
                     if (sampleDataDisabledReason) return { ok: false, message: sampleDataDisabledReason };
@@ -419,9 +483,11 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                                 key={table.name}
                                 className={`tv-tab ${i === validIdx && !showLog && !showTypes ? 'tv-tab-active' : ''}`}
                                 title={table.name}
-                                aria-label={`Open table ${table.name}`}
-                                onClick={() => {
-                                    setActiveTab(i);
+                                aria-label={formatMessage('Open table {name}', { name: table.name })}
+                                onClick={async () => {
+                                    if (!(await flushGrid())) return;
+                                    setActiveTab(table.name);
+                                    onSelectTable?.(table.name);
                                     setShowLog(false);
                                     setShowTypes(false);
                                     scrollTabIntoView(i);
@@ -439,9 +505,10 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                 {typeList.length > 0 && (
                     <button
                         className={`tv-tab tv-tab-types ${showTypes ? 'tv-tab-active' : ''}`}
-                        title="Types"
-                        aria-label="Open types"
-                        onClick={() => {
+                        title={'Types'}
+                        aria-label={'Open types'}
+                        onClick={async () => {
+                            if (!(await flushGrid())) return;
                             setShowTypes(!showTypes);
                             setShowLog(false);
                         }}
@@ -452,15 +519,16 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                             <rect x="3" y="14" width="7" height="7" />
                             <rect x="14" y="14" width="7" height="7" />
                         </svg>
-                        <span className="tv-tab-label">Types</span>
+                        <span className="tv-tab-label">{'Types'}</span>
                         <span className="tv-tab-count">{typeList.length}</span>
                     </button>
                 )}
                 <button
                     className={`tv-tab tv-tab-log ${showLog ? 'tv-tab-active' : ''} ${errorCount > 0 ? 'tv-tab-has-error' : ''} ${warningCount > 0 && errorCount === 0 ? 'tv-tab-has-warn' : ''}`}
-                    title="Execution log"
-                    aria-label="Open execution log"
-                    onClick={() => {
+                    title={'Execution log'}
+                    aria-label={'Open execution log'}
+                    onClick={async () => {
+                        if (!(await flushGrid())) return;
                         setShowLog(!showLog);
                         setShowTypes(false);
                     }}
@@ -468,28 +536,29 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
                     </svg>
-                    <span className="tv-tab-label">Log</span>
+                    <span className="tv-tab-label">{'Log'}</span>
                     {executionLog.length > 0 && <span className={`tv-tab-count ${errorCount > 0 ? 'tv-count-error' : ''}`}>{executionLog.length}</span>}
                 </button>
             </div>
 
             {getSampleDataContext && <div className="tv-generate-bar">
-                <span>Make your schema queryable</span>
+                <span>{'Make your schema queryable'}</span>
                 <button type="button" className="tv-download-btn" onClick={openSampleData} disabled={Boolean(sampleDataDisabledReason)} aria-busy={sampleOpening || undefined} aria-disabled={sampleOpening || undefined} onKeyDown={event => {
                     if (sampleOpening && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); sampleRequestRef.current = null; setSampleOpening(false); }
                 }} title={sampleDataDisabledReason || 'Create realistic rows using local dictionaries and your table constraints'}>
                     <span className="tv-generator-icon" aria-hidden="true">{sampleOpening ? <span className="tv-generator-spinner" /> : <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" /></svg>}</span>
-                    Generate sample data
+                    {'Generate sample data'}
                 </button>
                 <span className="tv-generator-status" role="status">{sampleOpening ? 'Opening sample data generator…' : ''}</span>
             </div>}
             {sampleOpenError && <p className="tv-generator-error" role="alert">{sampleOpenError}</p>}
+            {importError && <p className="tv-generator-error" role="alert">{importError}</p>}
 
             {/* Log View */}
             {showLog ? (
                 <div className="tv-log">
                     {executionLog.length === 0 ? (
-                        <div className="tv-log-empty">No statements executed.</div>
+                        <div className="tv-log-empty">{'No statements executed.'}</div>
                     ) : (
                         <>
                             <div className="tv-log-summary">
@@ -509,7 +578,7 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                                 {executionLog.map((entry, i) => (
                                     <div key={i} className={`tv-log-row tv-log-${entry.type}`}>
                                         <span className="tv-log-indicator" />
-                                        <span className="tv-log-msg">{entry.message}</span>
+                                        <span className="tv-log-msg">{entry.message}<SqlDiagnosticHelp diagnostic={entry} /></span>
                                     </div>
                                 ))}
                             </div>
@@ -553,41 +622,53 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                 </div>
             ) : /* Table Detail View */
             activeTable ? (
-                <div className="tv-detail">
+                <div className="tv-detail" ref={detailRef}>
                     {/* Structure — ERD-style card */}
-                    <div className="tv-section">
-                        <button className="tv-section-head tv-section-head--structure" onClick={toggleSchema}>
-                            <ChevronIcon expanded={schemaOpen} />
-                            <span>{activeTable.name}</span>
-                            <span className="tv-section-count">{activeTable.columns.length}</span>
-                        </button>
+                    <div className={`tv-section${canSplit ? ' tv-structure-split' : ''}`} ref={structureRef} style={split.firstStyle}>
+                        <div className="tv-section-toolbar">
+                            <button type="button" className="tv-section-head tv-section-head--structure" onClick={toggleSchema} aria-expanded={schemaOpen}>
+                                <ChevronIcon expanded={schemaOpen} />
+                                <span title={activeTable.name}>{activeTable.name}</span>
+                                <span className="tv-section-count">{activeTable.columns.length}</span>
+                            </button>
+                            {sqlDefinition && onGoToSqlDefinition && <button type="button" className="tv-download-btn tv-sql-definition-btn"
+                                aria-label={formatMessage('Go to SQL definition for {name}', { name: activeTable.name })}
+                                title={sqlDefinitionDisabledReason || `Go to SQL definition · ${sqlDefinition.title}, line ${sqlDefinition.line}`}
+                                disabled={Boolean(sqlDefinitionDisabledReason)}
+                                onClick={() => {
+                                    // Recheck live provenance in case SQL changed between
+                                    // this render and the click. Leave grid drafts in place.
+                                    if (!sqlDefinitionDisabledReason && getSqlDefinition?.(activeTable.name)) onGoToSqlDefinition(activeTable.name);
+                                }}>
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m8 5-7 7 7 7m8-14 7 7-7 7m-3-16-2 18" /></svg>
+                                <span>{'Go to SQL'}</span>
+                            </button>}
+                        </div>
                         <div className={`tv-section-body ${schemaOpen ? 'tv-section-open' : ''}`}>
-                            <div className="tv-erd-rows">
+                            <div className="tv-erd-rows tv-schema-rows">
                                 {activeTable.columns.map((col) => {
                                     const indexTooltip = describeIndexesForColumn(col, activeTable.indexes);
                                     const showIndexIcon = col.indexed && !col.pk && !col.unique;
                                     const rowTitle = col.isEnum && col.enumValues ? `ENUM: ${col.enumValues.join(', ')}` : col.isComposite ? 'Composite type' : indexTooltip || undefined;
                                     return (
                                         <div key={col.name} className="tv-erd-row" title={rowTitle}>
-                                            <div className="tv-erd-col-name">
-                                                {col.pk && <KeyIcon />}
-                                                {col.fk && <ChainIcon />}
-                                                {col.isEnum && !col.pk && !col.fk && <EnumIcon />}
-                                                {showIndexIcon && <IndexIcon />}
-                                                <span>{col.name}</span>
+                                            <div className="tv-erd-col-name" title={col.name}>
+                                                <span className="tv-erd-col-icon" aria-hidden="true">{col.pk ? <KeyIcon /> : col.fk ? <ChainIcon /> : col.isEnum ? <EnumIcon /> : showIndexIcon ? <IndexIcon /> : null}</span>
+                                                <span className="tv-erd-col-label">{col.name}</span>
                                             </div>
                                             <div className="tv-erd-col-right">
-                                                <span className="tv-erd-col-type">{col.type}</span>
-                                                {col.pk && <span className="tv-tag tv-tag-pk">PK</span>}
-                                                {col.notNull && !col.pk && <span className="tv-tag tv-tag-nn">NN</span>}
-                                                {col.fk && <span className="tv-tag tv-tag-fk">FK</span>}
-                                                {col.unique && <span className="tv-tag tv-tag-uq">UQ</span>}
+                                                <span className="tv-erd-col-type" title={col.type}>{col.type}</span>
+                                                <span className="tv-erd-col-flags">
+                                                {col.pk && <abbr className="tv-tag tv-tag-pk" title={'Primary key'}>PK</abbr>}
+                                                {col.notNull && !col.pk && <abbr className="tv-tag tv-tag-nn" title={'Required (NOT NULL)'}>NN</abbr>}
+                                                {col.fk && <abbr className="tv-tag tv-tag-fk" title={'Foreign key'}>FK</abbr>}
+                                                {col.unique && <abbr className="tv-tag tv-tag-uq" title={'Unique'}>UQ</abbr>}
                                                 {col.indexed && !col.pk && !col.unique && (
                                                     <span className="tv-tag tv-tag-idx" title={indexTooltip || 'Indexed'}>
                                                         IDX
                                                     </span>
                                                 )}
-                                                {col.defaultVal && (
+                                                {col.defaultVal != null && col.defaultVal !== '' && (
                                                     <span className="tv-tag tv-tag-def" title={`DEFAULT ${col.defaultVal}`}>
                                                         DEF
                                                     </span>
@@ -602,6 +683,8 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                                                         ENUM
                                                     </span>
                                                 )}
+                                                {(col.computed || col.generatedExpr?.length > 0) && <abbr className="tv-tag tv-tag-nn" title="Generated column; edit its expression in SQL">GEN</abbr>}
+                                                </span>
                                             </div>
                                         </div>
                                     );
@@ -610,12 +693,13 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                         </div>
                     </div>
 
+                    {canSplit && <PaneDivider label="Resize schema and data" split={split} />}
                     {/* Data Section */}
                     <div className={`tv-section tv-section-grow ${dataOpen ? 'tv-section-expanded' : ''}`}>
                         <div className="tv-section-toolbar">
-                            <button className="tv-section-head tv-section-head--data" onClick={toggleData}>
+                            <button type="button" className="tv-section-head tv-section-head--data" onClick={toggleData} aria-expanded={dataOpen}>
                                 <ChevronIcon expanded={dataOpen} />
-                                <span>Data</span>
+                                <span>{'Data'}</span>
                                 <span className="tv-section-count">{activeTable.rows.length}</span>
                             </button>
                             <button
@@ -631,42 +715,13 @@ export default function TableViewer({ tables, types, executionLog, getSampleData
                             </button>
                         </div>
                         <div className={`tv-section-body tv-section-body-scroll ${dataOpen ? 'tv-section-open' : ''}`}>
-                            {activeTable.rows.length > 0 ? (
-                                <table className="tv-data">
-                                    <thead>
-                                        <tr>
-                                            <th className="tv-data-num">#</th>
-                                            {activeTable.columns.map((col) => (
-                                                <th key={col.name}>
-                                                    {col.name}
-                                                    {col.pk && <span className="tv-th-pk">PK</span>}
-                                                </th>
-                                            ))}
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {activeTable.rows.map((row, rowIdx) => (
-                                            <tr key={rowIdx}>
-                                                <td className="tv-data-num">{rowIdx + 1}</td>
-                                                {activeTable.columns.map((col) => (
-                                                    <td key={col.name}>
-                                                        <CellValue value={row[col.name]} />
-                                                    </td>
-                                                ))}
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            ) : (
-                                <div className="tv-data-empty">
-                                    <div>
-                                        <div>
-                                            No rows yet — use <code>INSERT INTO {activeTable.name}</code>
-                                        </div>
-                                        <div className="tv-data-empty-hint">{getSampleDataContext ? 'or use Generate sample data above' : 'or ask AI to generate sample data'}</div>
-                                    </div>
-                                </div>
-                            )}
+                            <DataGrid columns={gridColumns} rows={activeTable.rows} label={`${activeTable.name} data`} scopeKey={activeTable.name} tableClassName="tv-data"
+                                getEditContext={getSampleDataContext}
+                                onEdit={onDataGridEdit ? (request, revision) => onDataGridEdit({ ...request, tableName: activeTable.name }, revision) : undefined}
+                                editDisabledReason={gridDisabledReason} onImport={onDataGridEdit ? openImport : undefined}
+                                importOpening={importOpening}
+                                onUndo={onUndoDataGridEdit} onRedo={onRedoDataGridEdit} canUndo={canUndoDataGridEdit} canRedo={canRedoDataGridEdit}
+                                registerSaveHandler={registerGridSave} onPendingChange={onDataGridPendingChange} />
                         </div>
                     </div>
                 </div>

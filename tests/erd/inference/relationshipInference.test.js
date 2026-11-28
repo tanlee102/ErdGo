@@ -180,4 +180,102 @@ describe('relationship inference', () => {
             to: { table: 'employees', column: 'id' },
         });
     });
+
+    it('prepares target-key eligibility once per call rather than once per source column', () => {
+        let constraintReads = 0;
+        const target = {
+            name: 'unrelated',
+            type: 'TEXT',
+            get constraints() {
+                constraintReads += 1;
+                return [];
+            },
+        };
+        const input = schema([
+            { name: 'targets', columns: [target] },
+            { name: 'sources', columns: [column('unrelated', 'TEXT')] },
+        ]);
+
+        expect(inferRelationships(input)).toEqual([]);
+        const firstReads = constraintReads;
+        expect(firstReads).toBeGreaterThan(0);
+        constraintReads = 0;
+        input.tables[1].columns.push(...Array.from({ length: 80 }, () => column('unrelated', 'TEXT')));
+        expect(inferRelationships(input)).toEqual([]);
+        // Increasing eligible sources must not repeat target-key inspection.
+        expect(constraintReads).toBe(firstReads);
+        expect(inferRelationships(input)).toEqual([]);
+        expect(constraintReads).toBe(firstReads * 2);
+    });
+
+    it('observes target-key, type and column-array changes between calls on the same schema', () => {
+        const key = column('id', 'BIGINT');
+        const source = column('user_id', 'BIGINT');
+        const input = schema([
+            { name: 'users', columns: [key] },
+            { name: 'posts', columns: [source] },
+        ]);
+        expect(inferRelationships(input)).toEqual([]);
+
+        key.constraints.push('PK');
+        const first = inferRelationships(input);
+        expect(first).toHaveLength(1);
+        key.compositePk = true;
+        expect(inferRelationships(input)).toEqual([]);
+        key.compositePk = false;
+        source.type = 'TEXT';
+        expect(inferRelationships(input)).toEqual([]);
+
+        input.tables[0].columns.splice(0, 1, column('code', 'TEXT', { unique: true }));
+        source.name = 'user_code';
+        const later = inferRelationships(input);
+        expect(later).toHaveLength(1);
+        expect(later[0]).toMatchObject({
+            from: { table: 'posts', column: 'user_code' },
+            to: { table: 'users', column: 'code' },
+            confidence: 94,
+        });
+        expect(first[0]).toMatchObject({
+            from: { table: 'posts', column: 'user_id' },
+            to: { table: 'users', column: 'id' },
+            confidence: 97,
+        });
+    });
+
+    it('skips target preparation when explicit FKs already cover every source column', () => {
+        let constraintReads = 0;
+        const onlyColumn = {
+            name: 'owner_id',
+            type: 'INT',
+            get constraints() {
+                constraintReads += 1;
+                return ['PK'];
+            },
+        };
+        const input = schema([{ name: 'owners', columns: [onlyColumn] }], [
+            { from: { table: 'owners', column: 'owner_id' }, to: { table: 'owners', column: 'owner_id' } },
+        ]);
+        expect(inferRelationships(input)).toEqual([]);
+        expect(constraintReads).toBe(0);
+    });
+
+    it('retains the first equally scored key and its original reason text for a duplicate endpoint', () => {
+        const input = schema([
+            { name: 'users', columns: [column('id', 'INT', { pk: true }), column('id', 'int', { pk: true })] },
+            { name: 'posts', columns: [column('user_id', 'INT')] },
+        ]);
+        // Duplicate PK columns form a composite target and remain ineligible.
+        expect(inferRelationships(input)).toEqual([]);
+        input.tables[0].columns.forEach((entry) => {
+            entry.pk = false;
+            entry.constraints = ['UQ'];
+        });
+        const result = inferRelationships(input);
+        expect(result).toHaveLength(1);
+        expect(result[0].reasons).toEqual([
+            'Column name matches users.id',
+            'Target column is a non-composite unique key',
+            'Column types match exactly (INT)',
+        ]);
+    });
 });

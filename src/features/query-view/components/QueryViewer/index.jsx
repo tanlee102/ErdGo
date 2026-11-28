@@ -6,6 +6,12 @@ import { monacoOptions } from '@/config/monacoOptions';
 import { executeSelectQuery } from '@/features/query-view/lib/queryExecutor';
 import SendIcon from '@/icons/SendIcon';
 import ClearIcon from '@/icons/ClearIcon';
+import { Download } from 'lucide-react';
+import PaneDivider from '@/components/PaneDivider';
+import usePaneSplit from '@/components/PaneDivider/usePaneSplit';
+import DataGrid from '@/features/data-view/components/DataGrid';
+import SqlDiagnosticHelp from '@/components/SqlDiagnosticHelp';
+import { buildQueryCsvDownload } from '@/features/data-view/lib/exportTableData';
 import './index.css';
 
 function getNowMs() {
@@ -25,17 +31,14 @@ function formatElapsedMs(value) {
     return `${Math.round(value)} ms`;
 }
 
-function QueryCellValue({ value }) {
-    if (value === null || value === undefined) return <span className="qv-cell-null">NULL</span>;
-    if (typeof value === 'boolean') return <span className={`qv-cell-bool ${value ? 'qv-bool-true' : 'qv-bool-false'}`}>{String(value)}</span>;
-    if (typeof value === 'number') return <span className="qv-cell-number">{value}</span>;
-    if (Array.isArray(value) || typeof value === 'object') return <span>{JSON.stringify(value)}</span>;
-    return <span>{String(value)}</span>;
-}
+const readQueryValue = (row, _column, index) => row[index];
 
-export default function QueryViewer({ querySentence = '', onQuerySentenceChange, tables, queryExecution, executionSchemaKey, onExecuteQuery }) {
+export default function QueryViewer({ querySentence = '', onQuerySentenceChange, tables, queryExecution, executionSchemaKey, onExecuteQuery, documentKey = 'query' }) {
     const { theme } = useContext(ThemeContext);
     const editorRef = useRef(null);
+    const rootRef = useRef(null);
+    const toolbarRef = useRef(null);
+    const split = usePaneSplit({ containerRef: rootRef, leadingRef: toolbarRef, scopeKey: documentKey, defaultSize: () => Math.min(360, Math.max(180, window.innerHeight * .34)) });
     // Monaco commands are registered once on mount. Refs keep Cmd/Ctrl+Enter
     // executing against the latest query, schema key, tables, and callback.
     const queryRef = useRef(querySentence);
@@ -48,6 +51,15 @@ export default function QueryViewer({ querySentence = '', onQuerySentenceChange,
     const queryResult = activeExecution?.result || null;
     const queryError = queryResult?.errors?.find((entry) => entry.type === 'error');
     const elapsedMs = activeExecution?.elapsedMs || 0;
+    const gridColumns = useMemo(() => queryResult?.columns.map((column, index) => ({ key: `result-${index}`, label: column.label })) || [], [queryResult?.columns]);
+    const gridScope = JSON.stringify(gridColumns.map(column => column.label));
+    const downloadResults = () => {
+        const { csv, fileName } = buildQueryCsvDownload(queryResult);
+        const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+        const link = document.createElement('a'); link.href = url; link.download = fileName;
+        document.body.appendChild(link); link.click(); link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 100);
+    };
 
     useEffect(() => {
         queryRef.current = querySentence;
@@ -122,88 +134,57 @@ export default function QueryViewer({ querySentence = '', onQuerySentenceChange,
     }, [runQuery]);
 
     return (
-        <div className="qv">
-            <div className="qv-toolbar">
+        <div className="qv" ref={rootRef}>
+            <div className="qv-toolbar" ref={toolbarRef}>
                 <div className="qv-toolbar-main">
-                    <span className="qv-toolbar-title">Query</span>
+                    <span className="qv-toolbar-title">{'Query'}</span>
                     <span className={`qv-status qv-status-${statusLabel.toLowerCase()}`}>
                         <span className="qv-status-dot" />
                         {statusLabel}
                     </span>
                 </div>
                 <div className="qv-toolbar-actions">
-                    <button className="qv-action-btn" type="button" onClick={clearQuery} disabled={!querySentence && !executedQuery} title="Clear query">
+                    <button className="qv-action-btn" type="button" onClick={clearQuery} disabled={!querySentence && !executedQuery} title={'Clear query'}>
                         <ClearIcon width="14px" height="14px" />
-                        Clear
+                        {'Clear'}
                     </button>
-                    <button className="qv-action-btn qv-action-primary" type="button" onClick={runQuery} disabled={!querySentence.trim()} title="Run query">
+                    <button className="qv-action-btn qv-action-primary" type="button" onClick={runQuery} disabled={!querySentence.trim()} title={`${'Run query'} · Ctrl+Enter / ⌘Enter`}>
                         <SendIcon width="14px" height="14px" />
-                        Run
+                        {'Run'}
                     </button>
                 </div>
             </div>
 
-            <div className="qv-input-bar">
-                <div className="qv-editor-shell">
+            <div className="qv-input-bar" style={split.firstStyle}>
+                <div className="qv-editor-shell" dir="ltr">
                     <MonacoEditor height="100%" language="sql" theme={theme === 'dark' ? 'vs-dark' : 'vs'} value={querySentence} onChange={handleQueryChange} onMount={handleEditorMount} options={queryEditorOptions} />
                 </div>
             </div>
 
+            <PaneDivider label="Resize query editor and results" split={split} />
             <div className="qv-result">
                 {queryError ? (
                     <>
                         <div className="qv-result-meta qv-result-meta-error">
-                            <span className="qv-result-title">Query error</span>
+                            <span className="qv-result-title">{'Query error'}</span>
                             <span className="qv-result-stat">{formatElapsedMs(elapsedMs)}</span>
                         </div>
-                        <div className="qv-message qv-message-error">{queryError.message}</div>
+                        <div className="qv-message qv-message-error" role="alert">{queryError.message}<SqlDiagnosticHelp diagnostic={queryError} /></div>
                     </>
                 ) : !queryResult || queryResult.columns.length === 0 ? (
-                    <div className="qv-empty">No query result</div>
+                    <div className="qv-empty">{'No query result'}</div>
                 ) : (
                     <>
-                        <div className="qv-result-meta">
-                            <span className="qv-result-title">Results</span>
-                            <span className="qv-result-stat">{queryResult.meta.rowCount} rows</span>
-                            <span className="qv-result-stat">{queryResult.columns.length} columns</span>
-                            <span className="qv-result-stat">{formatElapsedMs(elapsedMs)}</span>
-                        </div>
-                        <div className="qv-table-wrap">
-                            <table className="qv-table" aria-label="Query result table">
-                                <thead>
-                                    <tr>
-                                        <th className="qv-table-rownum" scope="col">
-                                            #
-                                        </th>
-                                        {queryResult.columns.map((column) => (
-                                            <th key={column.key} scope="col" title={column.label}>
-                                                {column.label}
-                                            </th>
-                                        ))}
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {queryResult.rows.length === 0 ? (
-                                        <tr>
-                                            <td colSpan={queryResult.columns.length + 1}>
-                                                <div className="qv-empty qv-empty-table">No rows returned</div>
-                                            </td>
-                                        </tr>
-                                    ) : (
-                                        queryResult.rows.map((row, rowIndex) => (
-                                            <tr key={rowIndex}>
-                                                <td className="qv-table-rownum">{rowIndex + 1}</td>
-                                                {row.map((value, cellIndex) => (
-                                                    <td key={`${rowIndex}-${cellIndex}`}>
-                                                        <QueryCellValue value={value} />
-                                                    </td>
-                                                ))}
-                                            </tr>
-                                        ))
-                                    )}
-                                </tbody>
-                            </table>
-                        </div>
+                        {hasDraftChanges && <p className="qv-result-stale" role="status">Results from the previous run. Run your edited query to refresh.</p>}
+                        <DataGrid columns={gridColumns} rows={queryResult.rows} readValue={readQueryValue} label={'Query result table'} scopeKey={gridScope} tableClassName="qv-table" emptyMessage={'No rows returned'}
+                            toolbarSummary={<div className="qv-result-summary">
+                                <span className="qv-result-title">{'Results'}</span>
+                                <span className="qv-result-stat">{`${queryResult.meta.rowCount} ${queryResult.meta.rowCount === 1 ? 'row' : 'rows'}`}</span>
+                                <span className="qv-result-stat">{`${queryResult.columns.length} ${queryResult.columns.length === 1 ? 'column' : 'columns'}`}</span>
+                                <span className="qv-result-stat">{formatElapsedMs(elapsedMs)}</span>
+                            </div>}
+                            toolbarActions={<button type="button" className="qv-export" onClick={downloadResults} disabled={!queryResult.rows.length} aria-label={'Download query results as CSV'}><Download size={13} />CSV</button>}
+                        />
                     </>
                 )}
             </div>

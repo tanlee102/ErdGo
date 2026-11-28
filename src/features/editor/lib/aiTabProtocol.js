@@ -1,3 +1,5 @@
+import { formatSqlAiWorkspace } from './aiPrompt.js';
+
 const AI_TAB_WORKSPACE_VERSION = 1;
 
 function normalizeText(value) {
@@ -29,5 +31,5 @@ export function createAiTabWorkspace(tabs, activeTabId) {
 }
 
 export function formatAiTabWorkspace(workspace) {
-    return JSON.stringify(workspace, null, 2);
+    return formatSqlAiWorkspace(workspace);
 }

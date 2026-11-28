@@ -4,6 +4,7 @@ import { SAMPLE_GENERATORS, SAMPLE_NAME_DICTIONARIES } from '@/features/data-vie
 import { SAMPLE_DATA_CATALOG, SAMPLE_NAME_PROFILES } from '@/features/data-view/lib/sampleDataCatalog';
 import { createSampleRandom, samplePerson } from '@/features/data-view/lib/sampleDataValues';
 import { normalizeSampleValue } from '@/features/data-view/lib/sampleDataTypes';
+import { sampleLocaleVocabulary } from '@/features/data-view/lib/sampleDataLocale';
 import { createSqlExecutor } from '@/features/data-view/lib/sqlExecutor';
 
 function fixture(sql, tables, extra = {}) {
@@ -62,7 +63,7 @@ describe('sample dictionary and scalar coverage', () => {
     ])('keeps native %s spelling, name order and romanized handles', (locale, first, last, fullName, firstHandle, lastHandle) => {
         expect(samplePerson(() => 0, locale)).toMatchObject({ first, last, fullName, firstHandle, lastHandle });
     });
-    it.each(['unknown', '__proto__', 'constructor'])('uses general English for the unrecognized dictionary %s', locale => {
+    it.each(['unknown', '__proto__', 'constructor', 'fr-UNKNOWN', 'ja-jp'])('uses general English for the unrecognized dictionary %s', locale => {
         expect(samplePerson(createSampleRandom('fallback'), locale)).toEqual(samplePerson(createSampleRandom('fallback'), 'en'));
     });
     it('recognizes timestamp/date/time names in text-backed schemas without overriding native types', () => {
@@ -72,8 +73,8 @@ describe('sample dictionary and scalar coverage', () => {
             for (const name of ['created_at', 'updatedAt', 'last_seen_at']) expect(row[name]).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
             expect(row.birth_date).toMatch(/^\d{4}-\d\d-\d\d$/);
             expect(row.start_time).toMatch(/^\d\d:\d\d:\d\d$/);
-            expect(row.located_at).toContain('sample');
-            expect(row.switch_on).toContain('sample');
+            expect(sampleLocaleVocabulary('en').descriptions).toContain(row.located_at);
+            expect(sampleLocaleVocabulary('en').descriptions).toContain(row.switch_on);
             expect(Number.isInteger(row.expires_at)).toBe(true);
         }
     });

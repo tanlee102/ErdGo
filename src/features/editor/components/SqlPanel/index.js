@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PanelLeft } from 'lucide-react';
 import SqlHeader from '../SqlHeader';
+import SqlFileToolbar from '../SqlFileToolbar';
 import FileNameInput from '../FileNameInput';
 import ErrorDisplay from '../ErrorDisplay';
 import MonacoEditorWrapper from '../MonacoEditorWrapper';
@@ -8,6 +10,7 @@ import StatusBar from '../StatusBar';
 import ChatInput from '../ChatInput';
 import SqlTabsBar from '../SqlTabsBar';
 import SqlImportDialog from '../SqlImportDialog';
+import SqlExportLoader from '../SqlExportDialog/SqlExportLoader';
 import { useConfirm } from '@/components/ConfirmDialog';
 import { useNotifications } from '@/components/Notifications';
 import { createAiTabWorkspace } from '@/features/editor/lib/aiTabProtocol';
@@ -16,14 +19,34 @@ import { getAiWorkingWorkspace } from '@/features/editor/lib/aiWorkingWorkspace'
 
 import './index.css';
 
-export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpdate, isSaving, activeFileId, aiReviewViewStateCaptureRef, schemaQuality, sqlImportRequestVersion = 0 }) {
+const SqlExplorer = lazy(() => import('../SqlExplorer'));
+
+function editorModelPathSegment(key) {
+    const value = String(key || 'new');
+    // Monaco decodes URI escapes before exposing model.uri.path. Use an
+    // unambiguous URI-safe key so the source-to-editor ownership checks match.
+    return /^[A-Za-z0-9_-]+$/.test(value) ? value : `~${Array.from(value, char => char.codePointAt(0).toString(16)).join('-')}`;
+}
+
+export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, sqlExplorer, saveOrUpdate, isSaving, activeFileId, editorDocumentKey = activeFileId, aiReviewViewStateCaptureRef, schemaQuality, sqlImportRequestVersion = 0 }) {
     const sqlPanelRef = useRef(null);
+    const fileActionsRef = useRef(null);
+    const [fileWrapPreferences, setFileWrapPreferences] = useState({ key: null, tabs: {} });
+    const fileViewKey = JSON.stringify([editorDocumentKey, sqlTabs.hydrationVersion]);
+    const wordWrap = fileWrapPreferences.key === fileViewKey && fileWrapPreferences.tabs[sqlTabs.activeTabId] === true;
+    const setWordWrap = value => setFileWrapPreferences(previous => ({
+        key: fileViewKey,
+        tabs: { ...(previous.key === fileViewKey ? previous.tabs : {}), [sqlTabs.activeTabId]: value === true },
+    }));
+    const explorerToggleRef = useRef(null);
+    const closeExplorer = () => { sqlExplorer?.setPanelOpen(false); explorerToggleRef.current?.focus(); };
     const importDragDepthRef = useRef(0);
     const handledStartImportVersionRef = useRef(0);
     const [isChatCollapsed, setIsChatCollapsed] = useState(false);
     const [isImportDialogOpen, setIsImportDialogOpen] = useState(false);
     const [isImportDragging, setIsImportDragging] = useState(false);
     const [importFileRequest, setImportFileRequest] = useState(null);
+    const [exportRequest, setExportRequest] = useState(null);
     const { confirm } = useConfirm();
     const { notifySuccess, notifyWarning } = useNotifications();
     const isTabbedAiReview = erdData.showAiSuggestions && aiDiff?.reviewMode === 'tabs';
@@ -33,6 +56,18 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
     // AI mode freezes file/tab controls that would invalidate the review base.
     // Users can still inspect tabs and accept/reject review blocks.
     const isAiMode = isPreviewAiReview || erdData.currentlyProcessingAi;
+    const canExport = !isAiMode && !erdData.isLoading && (!sqlExplorer || sqlExplorer.ready);
+    useEffect(() => {
+        if (!canExport || exportRequest?.lifetime !== fileViewKey) setExportRequest(null);
+    }, [canExport, exportRequest?.lifetime, fileViewKey]);
+    const openSqlExport = () => {
+        if (!canExport) return;
+        // Capture text and organization together. Preview/ZIP never read later
+        // tabs, AI candidates, or pending changes in a different workspace.
+        const tabs = (sqlTabs.getTabs?.() || sqlTabs.tabs).map(({ id, title, sql, isInactive }) => ({ id, title, sql, isInactive }));
+        setExportRequest({ lifetime: fileViewKey, tabs, activeTabId: sqlTabs.activeTabId, workspaceName: erdData.fileName,
+            explorer: { version: 1, folders: (sqlExplorer?.folders || []).map(folder => ({ ...folder })), tabFolders: { ...sqlExplorer?.tabFolders } } });
+    };
 
     useEffect(() => {
         if (!sqlImportRequestVersion || isAiMode || handledStartImportVersionRef.current === sqlImportRequestVersion) return;
@@ -289,7 +324,8 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
                 </div>
             )}
 
-            <SqlHeader isOwner={erdData.isOwner} disabled={isAiMode} onImportSql={() => openSqlImport()} />
+            <SqlHeader disabled={isAiMode || erdData.isLoading} onImportSql={() => openSqlImport()} onExportSql={openSqlExport} exportDisabled={!canExport || !sqlTabs.tabs.length} />
+            {exportRequest?.lifetime === fileViewKey && canExport && <SqlExportLoader key={fileViewKey} {...exportRequest} onClose={() => setExportRequest(null)} />}
 
             {isImportDragging && (
                 <div className="sql-import-panel-drop" aria-hidden="true">
@@ -309,6 +345,14 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
 
             <ErrorDisplay error={isPreviewAiReview ? '' : erdData.error} onRetry={erdData.error?.startsWith('Failed to load local diagram:') ? erdData.retryLoad : undefined} retryDisabled={erdData.isLoading} />
 
+            <div className="sql-workspace-tabs">
+            {sqlExplorer && <button
+                ref={explorerToggleRef}
+                type="button" className={`sql-explorer-toggle${sqlExplorer.panelOpen ? ' active' : ''}`}
+                aria-label={'SQL Explorer'} aria-expanded={sqlExplorer.panelOpen}
+                title={(sqlExplorer.panelOpen ? 'Hide SQL Explorer' : 'Show folders and SQL files')} disabled={!sqlExplorer.ready}
+                onClick={sqlExplorer.togglePanel}
+            ><PanelLeft size={16} /><span>{'Explorer'}</span></button>}
             <SqlTabsBar
                 tabs={sqlTabs.tabs}
                 activeTabId={sqlTabs.activeTabId}
@@ -326,6 +370,7 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
                 reviewTabChanges={aiDiff?.tabChanges}
                 disabled={erdData.currentlyProcessingAi || isDocumentAiReview}
             />
+            </div>
 
             {isTabbedAiReview && aiDiff?.allBlocks?.length > 0 && (
                 <div className="ai-tab-review-summary">
@@ -397,10 +442,34 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
                 </div>
             )}
 
+            <div className={`sql-editing-area${sqlExplorer?.panelOpen ? ' has-explorer' : ''}`}>
+            {sqlExplorer?.panelOpen && <button type="button" className="sql-explorer-backdrop" aria-label={'Close SQL Explorer'} onClick={closeExplorer} />}
+            {sqlExplorer?.panelOpen && <Suspense fallback={<div className="sql-explorer-loading" role="status">Loading files…</div>}>
+                <SqlExplorer
+                    key={`${editorDocumentKey || 'new'}:${sqlTabs.hydrationVersion}`}
+                    {...sqlExplorer}
+                    tabs={sqlTabs.tabs} activeTabId={sqlTabs.activeTabId} dirtyTabIds={sqlTabs.dirtyTabIds}
+                    onClose={closeExplorer}
+                />
+            </Suspense>}
+            <div className="sql-editor-content">
+            <SqlFileToolbar
+                key={`${editorDocumentKey}:${sqlTabs.hydrationVersion}:${sqlTabs.activeTabId}`}
+                title={sqlTabs.activeTab?.title || sqlTabs.tabs.find(tab => tab.id === sqlTabs.activeTabId)?.title}
+                sql={sqlTabs.activeSql}
+                disabled={isAiMode || erdData.isLoading}
+                onClear={sqlTabs.setActiveTabSql}
+                onFindReplace={() => fileActionsRef.current?.findReplace()}
+                findDisabled={!erdData.isEditorReady}
+                wordWrap={wordWrap}
+                onWordWrapChange={setWordWrap}
+            />
             <MonacoEditorWrapper
                 sqlInput={sqlTabs.activeSql}
+                fileActionsRef={fileActionsRef}
+                wordWrap={wordWrap}
                 setSqlInput={sqlTabs.setActiveTabSql}
-                editorPath={`/sql-tabs/${activeFileId || 'new'}/${sqlTabs.activeTabId || 'default'}.sql`}
+                editorPath={`/sql-tabs/${editorModelPathSegment(editorDocumentKey)}/${editorModelPathSegment(sqlTabs.activeTabId || 'default')}.sql`}
                 modelReloadKey={sqlTabs.hydrationVersion}
                 setIsEditorReady={erdData.setIsEditorReady}
                 showAiSuggestions={isPreviewAiReview}
@@ -426,9 +495,12 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
                 }
             />
 
+            </div>
+            </div>
+
             <div className="chat-toggle-wrapper">
-                <button type="button" className="chat-toggle-btn" onClick={() => setIsChatCollapsed(!isChatCollapsed)}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <button type="button" className="chat-toggle-btn" aria-label="Chat" aria-expanded={!isChatCollapsed} onClick={() => setIsChatCollapsed(!isChatCollapsed)}>
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                         {isChatCollapsed ? <polyline points="18 15 12 9 6 15" /> : <polyline points="6 9 12 15 18 9" />}
                     </svg>
                     {isChatCollapsed && <span>Chat</span>}
@@ -437,8 +509,9 @@ export default function SqlPanel({ splitter, erdData, aiDiff, sqlTabs, saveOrUpd
 
             {/* Send the working workspace SQL, not always committed SQL, so AI follow-ups see accepted + pending review changes. */}
             {/* Freeze the exact request workspace so the incoming AI response is reviewed against the tabs that were sent. */}
+            {/* Logical identity covers same-URL New/reloads and preserves first-save adoption. */}
             <ChatInput
-                activeFileId={activeFileId}
+                activeFileId={editorDocumentKey}
                 sqlInput={aiWorkingWorkspace.sql}
                 originalSqlInput={erdData.originalSqlInput}
                 setOriginalSqlInput={erdData.setOriginalSqlInput}

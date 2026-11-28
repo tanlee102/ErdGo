@@ -1,8 +1,26 @@
 /** Seeded scalar generators. The catalog is loaded only with the generation engine. */
-import { inferSampleGenerator } from './sampleDataGenerators';
+import { inferSampleGenerator, sampleNumericProfile } from './sampleDataInference';
+import { sampleStatusChoices, sampleCategoryLabels, sampleHttpStatusChoices } from './sampleDataDomains';
 import { SAMPLE_DATA_CATALOG, SAMPLE_NAME_PROFILES } from './sampleDataCatalog';
+import { sampleLocaleVocabulary } from './sampleDataLocale';
 
-const { companies: COMPANIES, places: PLACES, products: PRODUCTS, words: WORDS, jobTitles: JOB_TITLES, departments: DEPARTMENTS, streets: STREETS, descriptions: DESCRIPTIONS } = SAMPLE_DATA_CATALOG;
+const { companies: COMPANIES, places: PLACES, words: WORDS, jobTitles: JOB_TITLES, departments: DEPARTMENTS, streets: STREETS } = SAMPLE_DATA_CATALOG;
+const ENGLISH_VOCABULARY = sampleLocaleVocabulary();
+
+function integerBounds(type, dialect) {
+    if (!/^(?:TINYINT|SMALLINT|MEDIUMINT|INT(?:EGER)?|BIGINT|INT[248]|SERIAL[248]?|BIGSERIAL|SMALLSERIAL)\b/.test(type)) return null;
+    const bits = /TINYINT/.test(type) ? 8 : /SMALLINT|INT2|SMALLSERIAL|SERIAL2/.test(type) ? 16 : /MEDIUMINT/.test(type) ? 24 : /BIGINT|INT8|BIGSERIAL|SERIAL8/.test(type) ? 53 : 32;
+    const unsigned = /UNSIGNED/.test(type) || dialect === 'mssql' && /TINYINT/.test(type);
+    return { min: unsigned ? 0 : bits === 53 ? -Number.MAX_SAFE_INTEGER : -(2 ** (bits - 1)),
+        max: bits === 53 ? Number.MAX_SAFE_INTEGER : 2 ** (bits - (unsigned ? 0 : 1)) - 1 };
+}
+
+// Decimal exponent shifts avoid binary multiplication excluding exact values
+// such as DECIMAL(4,2) 0.29 when converting bounds into integer grid positions.
+function scaleNumber(value, scale) {
+    const [coefficient, exponent = '0'] = String(value).split('e');
+    return Number(`${coefficient}e${Number(exponent) + scale}`);
+}
 
 // SQL validators normalize numeric strings and UUID case too. This conservative
 // key prevents fixture collisions before the authoritative engine checks them.
@@ -19,14 +37,24 @@ export function createSampleRandom(seed) {
     };
 }
 
-export function sampleValue({ column, config, ordinal, random, person, unique, hints, used = new Set(), spread = 0 }) {
+export function sampleValue({ column, config, ordinal, random, person, unique, hints = {}, used = new Set(), spread = 0 }) {
     const pick = values => values[Math.floor(random() * values.length)];
     const mode = config.generator === 'auto' || !config.generator ? inferSampleGenerator(column) : config.generator;
     const number = ordinal + 1;
     const first = person.first;
     const last = person.last;
     const place = person.place;
-    const name = column.name.toLowerCase();
+    const vocabulary = person.vocabulary || ENGLISH_VOCABULARY;
+    const chooseDomain = (domain, title) => {
+        const start = (Math.floor(spread * domain.length) + ordinal) % domain.length;
+        if (!domain.length) throw new Error(`${column.name}: no ${title} values fit its SQL constraints and configured range.`);
+        if (!unique) return domain[start];
+        for (let step = 0; step < domain.length; step++) {
+            const candidate = domain[(start + step) % domain.length];
+            if (!used.has(sampleValueKey(candidate))) return candidate;
+        }
+        throw new Error(`${column.name}: its unique ${title} domain is exhausted. Choose fewer rows or another generator.`);
+    };
     let value;
     if (mode === 'null') return null;
     if (mode === 'choice') {
@@ -49,7 +77,7 @@ export function sampleValue({ column, config, ordinal, random, person, unique, h
         const type = column.type.toUpperCase();
         if (/INT|SERIAL|NUMERIC|DECIMAL|NUMBER/.test(type)) {
             value = number;
-            const max = /TINYINT/.test(type) ? /UNSIGNED/.test(type) ? 255 : 127 : /SMALLINT|INT2/.test(type) ? 32767 : Number.MAX_SAFE_INTEGER;
+            const max = integerBounds(type, column.dialect)?.max ?? Number.MAX_SAFE_INTEGER;
             if (!Number.isSafeInteger(value) || value > max) throw new Error(`${column.name}: the sequential ID exceeds the column's numeric range.`);
         } else {
             const length = type.match(/CHAR\s*\(\s*(\d+)\s*\)/)?.[1];
@@ -61,16 +89,29 @@ export function sampleValue({ column, config, ordinal, random, person, unique, h
         const isInteger = mode === 'integer';
         const type = column.type.toUpperCase();
         const precision = type.match(/(?:DECIMAL|NUMERIC|NUMBER)\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)/);
-        const scale = isInteger ? 0 : precision ? Math.min(6, Number(precision[2] || 0)) : 2;
-        const widthMax = precision ? Math.min(1e9, 10 ** (Number(precision[1]) - Number(precision[2] || 0)) - 10 ** -scale) : /TINYINT/.test(type) ? /UNSIGNED/.test(type) ? 255 : 127 : /SMALLINT|INT2/.test(type) ? 32767 : 1e9;
-        const defaultMin = /age/.test(name) ? 18 : 0;
-        const defaultMax = /age/.test(name) ? 80 : /percent|rating/.test(name) ? 100 : 1000;
-        const automaticMin = hints.min ?? (hints.max != null && hints.max < defaultMin ? hints.max - 1000 : defaultMin);
-        const automaticMax = hints.max ?? Math.max(defaultMax, automaticMin + 1000);
-        const min = Math.max(config.min === '' || config.min == null ? automaticMin : Number(config.min), hints.min ?? -Infinity, /UNSIGNED/.test(type) ? 0 : -widthMax);
+        const nativeInteger = integerBounds(type, column.dialect);
+        const widthMax = nativeInteger?.max ?? (precision ? Math.min(1e9, 10 ** (Number(precision[1]) - Number(precision[2] || 0)) - 10 ** -Math.min(6, Number(precision[2] || 0))) : 1e9);
+        const widthMin = nativeInteger?.min ?? (/UNSIGNED/.test(type) ? 0 : -widthMax);
+        const profile = sampleNumericProfile(column);
+        const span = profile.max - profile.min;
+        const automaticMin = hints.min ?? (hints.max != null && hints.max < profile.min ? hints.max - span : profile.min);
+        const requestedMin = config.min === '' || config.min == null ? automaticMin : Number(config.min);
+        const automaticMax = hints.max ?? Math.max(profile.max, Math.max(automaticMin, requestedMin) + (Math.max(automaticMin, requestedMin) > profile.max ? span : 0));
+        const min = Math.max(config.min === '' || config.min == null ? automaticMin : Number(config.min), hints.min ?? -Infinity, widthMin);
         const max = Math.min(config.max === '' || config.max == null ? automaticMax : Number(config.max), hints.max ?? Infinity, widthMax);
+        // Unscaled floating types may need more than two decimal places to fit
+        // a small CHECK range. Keep automatic precision bounded to six places.
+        const fractionalDigits = value => {
+            const [coefficient, exponent = '0'] = String(value).split('e');
+            return Math.max(0, (coefficient.split('.')[1]?.length || 0) - Number(exponent));
+        };
+        const adaptiveScale = Math.max(2, max > min && max - min < .01 ? Math.ceil(-Math.log10(max - min)) + 1 : 2,
+            max === min ? fractionalDigits(min) : 0);
+        const scale = isInteger ? 0 : precision ? Math.min(6, Number(precision[2] || 0)) : Math.min(6, adaptiveScale);
         const factor = 10 ** scale;
-        const lo = Math.ceil(min * factor); const hi = Math.floor(max * factor);
+        const scaledMin = scaleNumber(min, scale); const scaledMax = scaleNumber(max, scale);
+        const lo = hints.minExclusive && min === hints.min ? Math.floor(scaledMin) + 1 : Math.ceil(scaledMin);
+        const hi = hints.maxExclusive && max === hints.max ? Math.ceil(scaledMax) - 1 : Math.floor(scaledMax);
         if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo > hi) throw new Error(`${column.name}: the numeric range has no values allowed by its type and CHECK constraints.`);
         const domain = hi - lo + 1;
         if (unique) {
@@ -85,6 +126,13 @@ export function sampleValue({ column, config, ordinal, random, person, unique, h
             // exercise low/high values rather than clustering around the middle.
             value = (ordinal % 10 === 0 ? lo : ordinal % 10 === 1 ? hi : lo + Math.floor(random() * domain)) / factor;
         }
+    } else if (mode === 'httpStatus') {
+        const min = config.min === '' || config.min == null ? hints.min ?? -Infinity : Math.max(Number(config.min), hints.min ?? -Infinity);
+        const max = config.max === '' || config.max == null ? hints.max ?? Infinity : Math.min(Number(config.max), hints.max ?? Infinity);
+        const choices = sampleHttpStatusChoices(column).filter(code => code >= min && code <= max
+            && (!hints.minExclusive || code > hints.min) && (!hints.maxExclusive || code < hints.max)
+            && (!hints.choices?.length || hints.choices.some(choice => String(choice) === String(code))));
+        value = chooseDomain(choices, 'HTTP status');
     } else if (mode === 'boolean') value = random() >= 0.5;
     else if (['date', 'datetime', 'time'].includes(mode)) {
         const start = Date.parse(config.startDate || '2024-01-01');
@@ -122,22 +170,27 @@ export function sampleValue({ column, config, ordinal, random, person, unique, h
     else if (mode === 'latitude') value = Number((place[5] + (random() - 0.5) * 0.005).toFixed(6));
     else if (mode === 'longitude') value = Number((place[6] + (random() - 0.5) * 0.005).toFixed(6));
     else if (mode === 'postal') value = place[2];
-    else if (mode === 'product') value = `${pick(WORDS).replace(/^./, char => char.toUpperCase())} ${pick(PRODUCTS)}`;
+    else if (mode === 'product') value = pick(vocabulary.products);
+    else if (mode === 'label') value = pick(sampleCategoryLabels(column));
     else if (mode === 'sku') value = `SKU-${String(number).padStart(8, '0')}`;
     else if (mode === 'slug') value = `${pick(WORDS)}-${pick(WORDS)}-${number}`;
-    else if (mode === 'status') value = ['pending', 'active', 'inactive', 'completed', 'cancelled'][ordinal % 5];
+    else if (mode === 'status') value = chooseDomain(sampleStatusChoices(column), 'status');
     else if (mode === 'color') value = '#' + Math.floor(random() * 16777216).toString(16).padStart(6, '0');
     else if (mode === 'ip') value = `10.${Math.floor(number / 65536) % 256}.${Math.floor(number / 256) % 256}.${number % 254 + 1}`;
     else if (mode === 'ipv6') value = `2001:db8:${Math.floor(number / 65536).toString(16)}::${(number % 65536).toString(16)}`;
     else if (mode === 'url') value = `https://example.com/items/${number}`;
-    else value = `${pick(DESCRIPTIONS)} (sample ${number})`;
+    else value = pick(vocabulary.descriptions);
     if (typeof value === 'string') {
-        const limit = column.type.match(/(?:VAR)?(?:N?CHAR|CHARACTER(?: VARYING)?)\s*\(\s*(\d+)\s*\)/i)?.[1];
-        // Preserve uniqueness after truncation. Domains/enums and fixed-format UUIDs
-        // are never rewritten: an incompatible schema must produce a diagnostic.
+        const limit = Number(column.type.match(/(?:VAR)?(?:N?CHAR|CHARACTER(?: VARYING)?)\s*\(\s*(\d+)\s*\)/i)?.[1] || 0);
+        const length = text => column.dialect === 'mssql' && /^N/i.test(column.type) ? text.length : [...text].length;
+        const fixedFormat = ['uuid', 'email', 'username', 'url', 'ip', 'ipv6', 'phone', 'sku', 'countryCode', 'currency', 'postal', 'color', 'status', 'date', 'time', 'datetime', 'json'].includes(mode);
+        if (limit && mode === 'email' && length(value) > limit) value = `${number.toString(36)}@example.com`;
+        if (limit && fixedFormat && length(value) > limit) throw new Error(`${column.name}: ${column.type} is too short for a valid ${mode} value. Increase the text length or choose a different generator.`);
+        // Format-sensitive values must never be cut into invalid emails, dates,
+        // URLs or JSON. Human-readable text can shrink while keeping its suffix.
         const suffix = unique && !['uuid', 'email', 'username', 'sequence', 'ip', 'ipv6', 'phone', 'sku', 'countryCode', 'currency', 'color', 'status', 'date', 'time', 'datetime', 'json'].includes(mode) ? `_${number}` : '';
-        value = limit ? value.slice(0, Math.max(0, Number(limit) - suffix.length)) + suffix : value + suffix;
-        if (limit && value.length > Number(limit)) throw new Error(`${column.name}: the text length is too small for unique values. Choose fewer rows or another generator.`);
+        if (!fixedFormat) value = limit ? [...value].slice(0, Math.max(0, limit - suffix.length)).join('') + suffix : value + suffix;
+        if (limit && length(value) > limit) throw new Error(`${column.name}: the text length is too small for unique values. Choose fewer rows or another generator.`);
     }
     return value;
 }
@@ -145,12 +198,14 @@ export function sampleValue({ column, config, ordinal, random, person, unique, h
 export function samplePerson(random, locale = 'en', ordinal = 0, spread = 0) {
     const pick = values => values[Math.floor(random() * values.length)];
     // An unknown/legacy caller falls back to the general English dictionary.
-    const profile = Object.hasOwn(SAMPLE_NAME_PROFILES, locale) ? SAMPLE_NAME_PROFILES[locale] : SAMPLE_NAME_PROFILES.en;
+    const profileKey = Object.hasOwn(SAMPLE_NAME_PROFILES, locale) ? locale : 'en';
+    const profile = SAMPLE_NAME_PROFILES[profileKey];
     const [first, firstHandle] = pick(profile.firstNames);
     const [last, lastHandle] = pick(profile.lastNames);
     const placeIndex = (Math.floor(spread * PLACES.length) + ordinal) % PLACES.length;
     return {
         first, last, firstHandle, lastHandle,
+        vocabulary: sampleLocaleVocabulary(profileKey),
         fullName: profile.familyFirst ? `${last}${profile.separator}${first}` : `${first}${profile.separator}${last}`,
         place: PLACES[placeIndex],
     };

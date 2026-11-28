@@ -71,6 +71,7 @@ export function createTableGroupInteraction({ canvas, getFrames, getTables, scre
 
     function release(event) {
         if (!drag || event.pointerId !== drag.pointerId) return;
+        if (!isActive()) { finish(true); return; }
         event.preventDefault();
         event.stopImmediatePropagation();
         pendingPoint = { clientX: event.clientX, clientY: event.clientY };

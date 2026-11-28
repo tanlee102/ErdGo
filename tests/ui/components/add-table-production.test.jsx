@@ -126,7 +126,7 @@ describe('Add Table production workflow', () => {
     });
     it('checks IF NOT EXISTS-only drafts on backdrop dismissal', async () => {
         const user = userEvent.setup(); setup('', {}, true); await user.click(screen.getByLabelText('IF NOT EXISTS'));
-        fireEvent.click(document.querySelector('.modal'));
+        await user.click(document.querySelector('.modal'));
         expect(screen.getByRole('dialog', { name: 'Discard changes?' })).toBeInTheDocument();
     });
     it('supports self-reference choices without showing unsupported SQL Server actions', async () => {

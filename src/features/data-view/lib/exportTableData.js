@@ -60,3 +60,13 @@ export function buildTableCsvDownload(table, now = new Date()) {
         fileName: `${tableName}-${stamp}.csv`,
     };
 }
+
+/** Query columns can repeat labels: serialize by position instead of object keys. */
+export function buildQueryCsvDownload(result, now = new Date()) {
+    const columns = Array.isArray(result?.columns) ? result.columns : [];
+    const rows = Array.isArray(result?.rows) ? result.rows : [];
+    const cell = value => escapeCsvCell(value !== null && typeof value === 'object' && !(value instanceof Date) ? JSON.stringify(value) : value);
+    const csv = [columns.map(column => escapeCsvCell(column.label)), ...rows.map(row => columns.map((_, index) => cell(row[index])))];
+    const stamp = now.toISOString().replace(/\.\d{3}Z$/, '').replace(/[:T]/g, '-');
+    return { csv: `\uFEFF${csv.map(row => row.join(',')).join('\r\n')}\r\n`, fileName: `query-results-${stamp}.csv` };
+}

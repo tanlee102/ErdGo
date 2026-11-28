@@ -313,16 +313,15 @@ export function tokenize(sqlInput, opts = {}) {
 
     function advance(n = 1) {
         while (n-- > 0 && i < len) {
-            // Treat LF, CRLF, and legacy CR as one logical line break while
-            // still moving `i` across every source character. This preserves
-            // both editor offsets and 1-based line/column diagnostics.
+            // Advance exactly one source code unit. Decoded strings and quoted
+            // identifiers consume every character, including both CRLF bytes;
+            // position tracking still counts the pair as one logical newline.
             if (sql[i] === '\r') {
                 i += 1;
-                if (sql[i] === '\n') i += 1;
                 line += 1;
                 col = 1;
             } else if (sql[i] === '\n') {
-                line += 1;
+                if (sql[i - 1] !== '\r') line += 1;
                 col = 1;
                 i += 1;
             } else {

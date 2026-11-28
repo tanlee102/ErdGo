@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Copy, Database, Download, Plus, RefreshCw, X } from 'lucide-react';
 import useModalFocus from '@/components/Modal/useModalFocus';
-import { SAMPLE_DATA_LIMITS, SAMPLE_GENERATORS, SAMPLE_NAME_DICTIONARIES } from '@/features/data-view/lib/sampleDataGenerators';
+import { SAMPLE_DATA_LIMITS, SAMPLE_GENERATORS, SAMPLE_NAME_DICTIONARIES, sampleNumericProfile, sampleColumnName } from '@/features/data-view/lib/sampleDataGenerators';
+import { gridDeclaredValue } from '@/features/data-view/lib/dataGridPresentation';
 import SampleDataWorker from '@/features/data-view/lib/sampleData.worker.js?worker';
 import './index.css';
 
@@ -68,6 +69,7 @@ export default function SampleDataDialog({ sql, onClose, onInsert }) {
     const invalidCount = model.tables.some(table => settings[table.name]?.enabled && (!Number.isInteger(Number(settings[table.name].count)) || Number(settings[table.name].count) < 1 || Number(settings[table.name].count) > SAMPLE_DATA_LIMITS.rowsPerTable));
     const busy = progress !== null;
     const preview = result?.previews[previewIndex] || result?.previews[0];
+    const previewColumns = model.tables.find(table => table.label === preview?.name || table.name === preview?.name)?.columns || [];
 
     const generate = () => {
         invalidate(); setProgress({ completed: 0, total });
@@ -100,12 +102,13 @@ export default function SampleDataDialog({ sql, onClose, onInsert }) {
                                 <option value="auto">Auto detect</option><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option><option value="mssql">SQL Server</option><option value="sqlite">SQLite</option>
                             </select></label>
                             <label>Repeatable seed<input data-modal-autofocus="true" value={seed} maxLength={80} onChange={event => { invalidate(); setSeed(event.target.value); }} /></label>
-                            <label>Name dictionary<select value={locale} onChange={event => { invalidate(); setLocale(event.target.value); }}>{SAMPLE_NAME_DICTIONARIES.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+                            <label>Sample language<select value={locale} onChange={event => { invalidate(); setLocale(event.target.value); }}>{SAMPLE_NAME_DICTIONARIES.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
                             <label>Rows for all tables<input type="number" min="1" max={SAMPLE_DATA_LIMITS.rowsPerTable} value={allCount} onChange={event => { invalidate(); const count = event.target.value; setAllCount(count); defaultCountRef.current = count; setSettings(current => Object.fromEntries(Object.entries(current).map(([name, value]) => [name, { ...value, count }]))); }} /></label>
                             <label>Nullable values (%)<input type="number" min="0" max="100" value={nullPercent} onChange={event => { invalidate(); setNullPercent(event.target.value); }} /></label>
                             <div className="sample-total"><strong>{total.toLocaleString()}</strong><span>new rows · {model.dialect === 'auto' ? 'portable SQL' : model.dialect}</span></div>
                         </div>
                         <p className="sample-help">Up to 5,000 rows per table and 10,000 per batch. Relationships follow your foreign keys. No AI key needed.</p>
+                        <p className="sample-help">Language applies to names, products, and descriptions. Locations, companies, and job titles use shared sample pools. Emails and websites use example.com.</p>
                         {inspecting && <p className="sample-help" role="status">Inspecting SQL schema…</p>}
                         <div className="sample-tables">
                             {model.tables.map(table => (
@@ -129,6 +132,8 @@ export default function SampleDataDialog({ sql, onClose, onInsert }) {
                                         const selectedGenerator = config.generator || column.suggested;
                                         const generator = selectedGenerator === 'auto' ? column.suggested : selectedGenerator;
                                         const managed = column.generatedExpr?.length || column.autoIncrement || column.fk;
+                                        const range = sampleNumericProfile(column);
+                                        const birthDate = /(?:^|_)(?:birth_date|birthdate|dob|date_of_birth)$/.test(sampleColumnName(column.name));
                                         return <div className="sample-column" key={column.name}>
                                             <div className="sample-column-name"><strong>{column.name}</strong><small>{column.type}{column.pk ? ' · PK' : ''}{column.notNull ? ' · required' : ''}</small></div>
                                             {managed ? <span className="sample-managed">{column.fk ? `Linked to ${column.refTable}` : column.generatedExpr?.length ? 'Computed by database' : 'Auto increment'}</span> : <div className="sample-column-controls">
@@ -136,8 +141,9 @@ export default function SampleDataDialog({ sql, onClose, onInsert }) {
                                                     {SAMPLE_GENERATORS.filter(option => (option.id !== 'default' || column.defaultVal != null) && (option.id !== 'null' || !column.notNull && !column.pk)).map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
                                                 </select>
                                                 {generator === 'choice' && <textarea aria-label={`Values for ${table.label}.${column.name}`} placeholder="One value per line" rows={3} value={config.choices?.join('\n') ?? (column.enumValues || column.hints.choices || []).join('\n')} onChange={event => updateColumn(table.name, column.name, { choices: event.target.value.split('\n').filter(value => value.length > 0) })} />}
-                                                {['integer', 'decimal'].includes(generator) && <div className="sample-range"><input aria-label={`Minimum for ${table.label}.${column.name}`} type="number" step="any" placeholder={String(column.hints.min ?? 0)} value={config.min ?? ''} onChange={event => updateColumn(table.name, column.name, { min: event.target.value })} /><span>to</span><input aria-label={`Maximum for ${table.label}.${column.name}`} type="number" step="any" placeholder={String(column.hints.max ?? 1000)} value={config.max ?? ''} onChange={event => updateColumn(table.name, column.name, { max: event.target.value })} /></div>}
-                                                {['date', 'datetime', 'time'].includes(generator) && <div className="sample-range"><input aria-label={`Start date for ${table.label}.${column.name}`} type="date" value={config.startDate || '2024-01-01'} onChange={event => updateColumn(table.name, column.name, { startDate: event.target.value })} /><span>to</span><input aria-label={`End date for ${table.label}.${column.name}`} type="date" value={config.endDate || '2025-12-31'} onChange={event => updateColumn(table.name, column.name, { endDate: event.target.value })} /></div>}
+                                                {['integer', 'decimal'].includes(generator) && <div className="sample-range"><input aria-label={`Minimum for ${table.label}.${column.name}`} type="number" step="any" placeholder={String(column.hints.min ?? range.min)} value={config.min ?? ''} onChange={event => updateColumn(table.name, column.name, { min: event.target.value })} /><span>to</span><input aria-label={`Maximum for ${table.label}.${column.name}`} type="number" step="any" placeholder={String(column.hints.max ?? range.max)} value={config.max ?? ''} onChange={event => updateColumn(table.name, column.name, { max: event.target.value })} /></div>}
+                                                {['date', 'datetime'].includes(generator) && <><div className="sample-range"><input aria-label={`Start date for ${table.label}.${column.name}`} type="date" value={config.startDate || ''} onChange={event => updateColumn(table.name, column.name, { startDate: event.target.value })} /><span>to</span><input aria-label={`End date for ${table.label}.${column.name}`} type="date" value={config.endDate || ''} onChange={event => updateColumn(table.name, column.name, { endDate: event.target.value })} /></div><small>Leave blank for automatic dates{birthDate && !column.temporalConstrained && !column.check?.length && !column.hints.choices?.length && !column.unique && !column.pk && (!config.generator || config.generator === 'auto') ? ' and age-matched birth dates' : ' (2024–2025)'}. Explicit dates take priority.</small></>}
+                                                {generator === 'time' && <small>Times cover 00:00:00–23:59:59.</small>}
                                             </div>}
                                         </div>;
                                     })}
@@ -152,7 +158,7 @@ export default function SampleDataDialog({ sql, onClose, onInsert }) {
                     {result && <div className="sample-preview" ref={previewRef}>
                         <div className="sample-preview-heading"><h3 aria-live="polite">{result.totalRows.toLocaleString()} rows ready</h3><label>Preview table<select aria-label="Preview table" value={previewIndex} onChange={event => setPreviewIndex(Number(event.target.value))}>{result.previews.map((item, index) => <option key={item.name} value={index}>{item.name} · {item.count} rows</option>)}</select></label></div>
                         <p className="sample-help">First {preview.rows.length} rows shown. All rows passed the Data View constraint checks.</p>
-                        <div className="sample-grid"><table aria-label="Generated sample rows"><thead><tr>{preview.columns.map(column => <th key={column}>{column}</th>)}</tr></thead><tbody>{preview.rows.map((row, index) => <tr key={index}>{preview.columns.map(column => <td key={column}>{row[column] == null ? <em>NULL</em> : String(row[column])}</td>)}</tr>)}</tbody></table></div>
+                        <div className="sample-grid"><table aria-label="Generated sample rows"><thead><tr>{preview.columns.map(column => <th key={column}>{column}</th>)}</tr></thead><tbody>{preview.rows.map((row, index) => <tr key={index}>{preview.columns.map(column => <td key={column}>{row[column] == null ? <em>NULL</em> : <bdi>{String(gridDeclaredValue(row[column], previewColumns.find(item => item.name === column)))}</bdi>}</td>)}</tr>)}</tbody></table></div>
                         {result.notes.map(note => <p className="sample-help" key={note}>{note}</p>)}
                         <details className="sample-sql"><summary>SQL preview · {(result.sql.length / 1024).toFixed(1)} KB</summary><pre>{result.sql.slice(0, 16000)}{result.sql.length > 16000 ? '\n-- Preview truncated. Download or insert for the complete SQL.' : ''}</pre></details>
                     </div>}

@@ -1,4 +1,5 @@
 import { parseAST } from './parse-ast/parseAst.js';
+import { tokenize } from './parse-ast/tokenize.js';
 import {
     DEFAULT_SCHEMA_NAME,
     buildIdentifierDisplayContext,
@@ -106,7 +107,7 @@ import {
  *     after being logged via `console.error` for browser-devtools triage.
  *
  * @param {string} sql - SQL DDL string (SQLite, PostgreSQL, MySQL, or MSSQL).
- * @param {{dialect?: 'auto'|'sqlite'|'postgres'|'mysql'|'mssql', defaultSchema?: string|null}|string} [options]
+ * @param {{dialect?: 'auto'|'sqlite'|'postgres'|'mysql'|'mssql', defaultSchema?: string|null, preserveForeignKeyConstraints?: boolean}|string} [options]
  * @returns {object} ERD schema (see file-level docblock for the full shape).
  */
 export function sqlToErdSchema(sql, options = {}) {
@@ -125,7 +126,7 @@ export function sqlToErdSchema(sql, options = {}) {
         const parseResult = parseAST(sql, options);
 
         const { ast } = parseResult;
-        const schema = convertAstToErdSchema(ast);
+        const schema = convertAstToErdSchema(ast, { preserveForeignKeyConstraints: options?.preserveForeignKeyConstraints === true });
         // Carry parse errors forward BEFORE validateSchema so that any
         // additional warnings emitted while pruning bad relations land in
         // the same list that the editor surfaces to the user.
@@ -307,7 +308,7 @@ function finalNamedObjectsAfterDrops(items, drops, { kind, dialect, defaultSchem
     });
 }
 
-function resolveLifecycleTable(active, name, explicitParts, dialect, defaultSchema) {
+function resolveLifecycleTable(active, activeByLeaf, name, explicitParts, dialect, defaultSchema) {
     const parts = identifierPartsFrom(name, explicitParts);
     const exactKey = lifecycleIdentifierKey(name, explicitParts, dialect, defaultSchema);
     if (exactKey && active.has(exactKey)) return active.get(exactKey);
@@ -317,8 +318,8 @@ function resolveLifecycleTable(active, name, explicitParts, dialect, defaultSche
     // established unique-leaf fallback for an unqualified operation. Never
     // guess when two live schemas expose the same leaf name.
     const leafKey = identifierLeafKey(parts, dialect);
-    const matches = Array.from(active.values()).filter((record) => identifierLeafKey(record.currentParts, dialect) === leafKey);
-    return matches.length === 1 ? matches[0] : null;
+    const matches = activeByLeaf.get(leafKey);
+    return matches?.size === 1 ? matches.values().next().value : null;
 }
 
 function tableReferenceObjects(table) {
@@ -350,6 +351,26 @@ function buildTableLifecyclePlan(ast, dialect, defaultSchema) {
     const referencePartsByOwner = new WeakMap();
     const unresolvedReferences = [];
     const active = new Map();
+    const activeByLeaf = new Map();
+    // Only live incarnations participate in unique-leaf fallback. Update both
+    // indexes before mutating a renamed record's parts, including case-only
+    // renames and later name reuse. Duplicate CREATEs stay out of both indexes.
+    const addActive = (key, record) => {
+        active.set(key, record);
+        const leafKey = identifierLeafKey(record.currentParts, dialect);
+        let matches = activeByLeaf.get(leafKey);
+        if (!matches) { matches = new Set(); activeByLeaf.set(leafKey, matches); }
+        matches.add(record);
+    };
+    const removeActive = key => {
+        const record = active.get(key);
+        if (!record) return;
+        active.delete(key);
+        const leafKey = identifierLeafKey(record.currentParts, dialect);
+        const matches = activeByLeaf.get(leafKey);
+        matches.delete(record);
+        if (matches.size === 0) activeByLeaf.delete(leafKey);
+    };
     const events = [];
 
     tables.forEach((table, order) => events.push({ kind: 'create', value: table, order, index: table.position?.start?.idx ?? order }));
@@ -366,7 +387,7 @@ function buildTableLifecyclePlan(ast, dialect, defaultSchema) {
             // identity before table renames or later same-named declarations.
             parts = [...namespace, ...parts]; referencePartsByOwner.set(reference, parts);
         }
-        const target = resolveLifecycleTable(active, reference.table, parts, dialect, defaultSchema);
+        const target = resolveLifecycleTable(active, activeByLeaf, reference.table, parts, dialect, defaultSchema);
         if (target) referenceTargets.set(reference, target);
         else unresolvedReferences.push({ reference, parts, index });
     };
@@ -390,7 +411,7 @@ function buildTableLifecyclePlan(ast, dialect, defaultSchema) {
                 // incarnation remains the only legal target for later DDL.
                 record.duplicateConflict = true;
             } else {
-                active.set(key, record);
+                addActive(key, record);
             }
             // Register the table before its references so self-referential FKs
             // bind to this exact incarnation.
@@ -399,16 +420,16 @@ function buildTableLifecyclePlan(ast, dialect, defaultSchema) {
         }
 
         if (event.kind === 'drop') {
-            const record = resolveLifecycleTable(active, event.value.name, event.value.nameParts, dialect, defaultSchema);
+            const record = resolveLifecycleTable(active, activeByLeaf, event.value.name, event.value.nameParts, dialect, defaultSchema);
             if (!record) return;
             operationTargets.set(event.value, record);
             record.dropKey = record.currentKey;
             record.dropBehavior = event.value.behavior || null;
-            active.delete(record.currentKey);
+            removeActive(record.currentKey);
             return;
         }
 
-        const record = resolveLifecycleTable(active, event.value.table, event.value.tableParts, dialect, defaultSchema);
+        const record = resolveLifecycleTable(active, activeByLeaf, event.value.table, event.value.tableParts, dialect, defaultSchema);
         if (!record) return;
         operationTargets.set(event.value, record);
 
@@ -424,23 +445,39 @@ function buildTableLifecyclePlan(ast, dialect, defaultSchema) {
         }
         const nextKey = lifecycleIdentifierKey(identifierFullName(nextParts), nextParts, dialect, defaultSchema);
         if (!nextKey || (active.has(nextKey) && active.get(nextKey) !== record)) return;
-        active.delete(record.currentKey);
+        removeActive(record.currentKey);
         record.currentParts = nextParts;
         record.currentKey = nextKey;
         record.aliasKeys.add(nextKey);
-        active.set(nextKey, record);
+        addActive(nextKey, record);
     });
 
     // SQLite permits forward FK references, and pasted migration corpora can
     // contain them for other dialects. Resolve an initially missing target to
     // the earliest later incarnation that ever owned that identifier, even if
     // the target was subsequently renamed.
+    const recordsByAlias = new Map();
+    if (unresolvedReferences.length) for (const record of records) {
+        for (const key of record.aliasKeys) {
+            let candidates = recordsByAlias.get(key);
+            if (!candidates) { candidates = []; recordsByAlias.set(key, candidates); }
+            candidates.push(record);
+        }
+    }
     unresolvedReferences.forEach(({ reference, parts, index }) => {
         const key = lifecycleIdentifierKey(reference.table, parts, dialect, defaultSchema);
-        const later = records
-            .filter((record) => record.createIndex >= index && record.aliasKeys.has(key))
-            .sort((left, right) => left.createIndex - right.createIndex)[0];
-        const target = later || resolveLifecycleTable(active, reference.table, parts, dialect, defaultSchema);
+        // CREATE events already populated records in stable source order.
+        // Lower-bound lookup retains the earliest eligible incarnation and
+        // tie order without filtering/sorting every record for every FK.
+        const candidates = recordsByAlias.get(key) || [];
+        let start = 0, end = candidates.length;
+        while (start < end) {
+            const middle = Math.floor((start + end) / 2);
+            if (candidates[middle].createIndex < index) start = middle + 1;
+            else end = middle;
+        }
+        const later = candidates[start];
+        const target = later || resolveLifecycleTable(active, activeByLeaf, reference.table, parts, dialect, defaultSchema);
         if (target) referenceTargets.set(reference, target);
     });
 
@@ -544,7 +581,7 @@ function alterForTableLifecycle(alter, lifecyclePlan) {
  *     so columns can point at the renderer display name without collapsing
  *     distinct domains like `s1.status` and `s2.status`.
  */
-function convertAstToErdSchema(ast) {
+function convertAstToErdSchema(ast, options = {}) {
     const schema = {
         enums: [],
         composites: [],
@@ -762,7 +799,7 @@ function convertAstToErdSchema(ast) {
                         if (constraint.name || constraint.expression) {
                             tableEntry.checkConstraints.push({ name: constraint.name || null, nameParts: constraint.nameParts || null, expression: constraint.expression || null });
                         }
-                        addCheckConstraintToColumns(erdTable.columns, constraint);
+                        addCheckConstraintToColumns(tableEntry, constraint);
                     } else if (constraint.kind === 'default' && constraint.column) {
                         const col = erdTable.columns.find((candidate) => candidate.name.toLowerCase() === String(constraint.column).toLowerCase());
                         if (col && constraint.expression) {
@@ -860,7 +897,7 @@ function convertAstToErdSchema(ast) {
     //     rename, drop, and index columns in one pass.
 
     // 4. Generate relations from foreign keys
-    generateRelations(schema, tableColumnsMap, tableResolver);
+    generateRelations(schema, tableColumnsMap, tableResolver, options);
 
     return schema;
 }
@@ -1625,7 +1662,7 @@ function applyAlterOperation(alter, context) {
         applyUniqueColumns(tableEntry, alter.columns, alter.name || null, alter.nameParts || null);
     } else if (alter.action === 'add_check' && alter.expression) {
         tableEntry.checkConstraints.push({ name: alter.name || null, nameParts: alter.nameParts || null, expression: alter.expression });
-        addCheckConstraintToColumns(tableEntry.columns, {
+        addCheckConstraintToColumns(tableEntry, {
             name: alter.name || null,
             kind: 'check',
             expression: alter.expression,
@@ -1856,15 +1893,15 @@ function convertColumnToErdFormat(col, enumTypes, typeResolver) {
  * column's `extras` tooltip text rather than as a global badge.
  *
  * Implementation notes:
- *   • Column refs are extracted with a permissive `\b[a-zA-Z_]\w*\b` regex,
- *     which means SQL keywords inside the expression (`AND`, `OR`, `IN`,
- *     literals, function names) will also be matched but harmlessly miss
- *     because no table has a column with that name.
+ *   • Token-aware binding excludes literal contents, function names, casts and
+ *     collations. Quoted identifiers retain dialect-specific identity.
+ *   • This is a tolerant metadata pass, not an expression validator: partial
+ *     tokens may still reveal real columns without rejecting healthy tables.
  *   • De-duplicates against existing `extras` so the same CHECK isn't
  *     attached twice when an inline CHECK and a named CONSTRAINT alias
  *     share an expression.
  */
-function addCheckConstraintToColumns(columns, constraint) {
+function addCheckConstraintToColumns(tableEntry, constraint) {
     if (!constraint || !constraint.expression) return;
 
     let checkText = `CHECK (${constraint.expression})`;
@@ -1872,17 +1909,61 @@ function addCheckConstraintToColumns(columns, constraint) {
         checkText = `${constraint.name}: ${checkText}`;
     }
 
-    const columnRefs = constraint.expression.match(/\b[a-zA-Z_][a-zA-Z0-9_]*\b/g) || [];
-
-    columnRefs.forEach((colRef) => {
-        const col = columns.find((c) => c.name.toLowerCase() === colRef.toLowerCase());
+    const { tokens } = tokenize(constraint.expression, { lowercaseIdentifiers: false, skipComments: true });
+    const isName = (token) => token && (token.type === 'IDENT' || token.type === 'KW');
+    const quoted = (token) => token?.type === 'IDENT' && /^["`[]/.test(token.raw || '');
+    const word = (token) => isName(token) && !quoted(token) ? String(token.value).toUpperCase() : null;
+    const syntaxWords = new Set(['AND', 'OR', 'NOT', 'IS', 'IN', 'BETWEEN', 'LIKE', 'ILIKE', 'ESCAPE', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'AS', 'COLLATE', 'DISTINCT', 'FROM', 'NULL', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP']);
+    const typeWords = new Set(['CHARACTER', 'VARYING', 'PRECISION', 'WITH', 'WITHOUT', 'TIME', 'ZONE', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'TO']);
+    let depth = 0;
+    let castTypeDepth = null;
+    for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        if (token.type === 'PUNC' && token.value === '(') { depth++; continue; }
+        if (token.type === 'PUNC' && token.value === ')') {
+            depth--;
+            if (castTypeDepth !== null && depth < castTypeDepth) castTypeDepth = null;
+            continue;
+        }
+        if (castTypeDepth !== null) continue;
+        if (word(token) === 'AS') { castTypeDepth = depth; continue; }
+        if (token.value === '::' || word(token) === 'COLLATE') {
+            const cast = token.value === '::';
+            let next = i + 1;
+            if (isName(tokens[next])) next++;
+            while (tokens[next]?.value === '.' && isName(tokens[next + 1])) next += 2;
+            if (cast) {
+                while (typeWords.has(word(tokens[next]))) next++;
+                if (tokens[next]?.value === '(') {
+                    let typeDepth = 0;
+                    do {
+                        if (tokens[next]?.value === '(') typeDepth++;
+                        if (tokens[next]?.value === ')') typeDepth--;
+                        next++;
+                    } while (next < tokens.length && typeDepth > 0);
+                }
+                while (tokens[next]?.value === '[' && tokens[next + 1]?.value === ']') next += 2;
+            }
+            i = next - 1;
+            continue;
+        }
+        if (!isName(token) || syntaxWords.has(word(token))) continue;
+        if (tableEntry.dialect === 'postgres' && ['TRUE', 'FALSE'].includes(word(token))) continue;
+        if (['DATE', 'TIME', 'TIMESTAMP', 'INTERVAL'].includes(word(token)) && tokens[i + 1]?.type === 'STRING') continue;
+        if (tokens[i + 1]?.value === '(' || tokens[i + 1]?.value === '.') continue;
+        // A composite member after `(row_column).field` is not another table
+        // column. Ordinary `table.column` qualification still binds its leaf.
+        if (tokens[i - 1]?.value === '.' && !isName(tokens[i - 2])) continue;
+        // EXTRACT's first argument is a date-part name, not a column.
+        if (word(tokens[i + 1]) === 'FROM' && tokens[i - 1]?.value === '(' && word(tokens[i - 2]) === 'EXTRACT') continue;
+        const col = findColumn(tableEntry, token.value, [{ value: token.value, quoted: quoted(token) }]);
         if (col) {
             const isDuplicate = col.extras.some((extra) => extra.includes('CHECK') && extra.includes(constraint.expression));
             if (!isDuplicate) {
                 col.extras.push(checkText);
             }
         }
-    });
+    }
 }
 
 /**
@@ -1904,7 +1985,11 @@ function addCheckConstraintToColumns(columns, constraint) {
  * matters when an inline `REFERENCES` is later restated by an
  * `ALTER TABLE ADD CONSTRAINT FOREIGN KEY` — we want one arrow, not two.
  */
-function generateRelations(schema, tableColumnsMap, tableResolver) {
+function generateRelations(schema, tableColumnsMap, tableResolver, { preserveForeignKeyConstraints = false } = {}) {
+    // Index endpoint tuples, not concatenated names: SQL identifiers can
+    // contain any separator. Keep the array and first declaration as the
+    // authoritative output order while avoiding a scan of every earlier edge.
+    const emittedEndpoints = new Map();
     // FK badges describe relations that actually survive final-state
     // validation. Clear optimistic parse-time markers first so an unknown or
     // no-longer-unique target cannot leave a misleading FK pill behind.
@@ -1981,8 +2066,18 @@ function generateRelations(schema, tableColumnsMap, tableResolver) {
                 const referencedColumn = resolvedRefColumns[idx];
                 if (!sourceColumn || !referencedColumn) return;
 
-                const exists = schema.relations.some((r) => r.from.table === tableName && r.from.column === sourceColumn && r.to.table === targetTableName && r.to.column === referencedColumn);
-                if (exists) return;
+                let sourceColumns = emittedEndpoints.get(tableName);
+                if (!sourceColumns) { sourceColumns = new Map(); emittedEndpoints.set(tableName, sourceColumns); }
+                let targetTables = sourceColumns.get(sourceColumn);
+                if (!targetTables) { targetTables = new Map(); sourceColumns.set(sourceColumn, targetTables); }
+                let targetColumns = targetTables.get(targetTableName);
+                if (!targetColumns) { targetColumns = new Set(); targetTables.set(targetTableName, targetColumns); }
+                // Visual model commands own complete constraints. Their opt-in
+                // projection must retain shared pairs in distinct constraints;
+                // ordinary SQL workspaces keep their established pair deduping.
+                const emittedKey = preserveForeignKeyConstraints ? JSON.stringify([referencedColumn, relationGroup]) : referencedColumn;
+                if (targetColumns.has(emittedKey)) return;
+                targetColumns.add(emittedKey);
 
                 const relation = {
                     from: { table: tableName, column: sourceColumn },

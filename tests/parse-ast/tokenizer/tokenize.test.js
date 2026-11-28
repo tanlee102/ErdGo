@@ -87,6 +87,15 @@ describe('Tokenizer — comments', () => {
 // String literals — every dialect's preferred quote/escape style
 // ════════════════════════════════════════════════════════════════════
 describe('Tokenizer — string literals', () => {
+    it.each(["'first\r\nsecond'", "N'first\r\nsecond'", '$body$first\r\nsecond$body$'])('preserves CRLF literal data and following source positions in %j', (literal) => {
+        const sql = `${literal}\r\nSELECT`;
+        const { tokens, errors } = tok(sql);
+        expect(errors).toEqual([]);
+        expect(tokens[0]).toMatchObject({ type: 'STRING', value: 'first\r\nsecond', raw: literal,
+            start: { idx: 0, line: 1, col: 1 }, end: { idx: literal.length, line: 2 } });
+        expect(tokens[1]).toMatchObject({ value: 'SELECT', start: { idx: literal.length + 2, line: 3, col: 1 } });
+    });
+
     it('parses a basic single-quoted string', () => {
         const { tokens } = tok(`'hello'`);
         expect(tokens[0]).toMatchObject({ type: 'STRING', value: 'hello' });
@@ -150,6 +159,15 @@ line two$body$`);
 // Identifier quoting — ANSI " ", MySQL `, MSSQL [ ]
 // ════════════════════════════════════════════════════════════════════
 describe('Tokenizer — identifier quoting', () => {
+    it.each(['"first\r\nsecond"', '`first\r\nsecond`', '[first\r\nsecond]'])('preserves CRLF quoted identifier text and source positions in %j', (literal) => {
+        const sql = `${literal}\r\nSELECT`;
+        const { tokens, errors } = tok(sql);
+        expect(errors).toEqual([]);
+        expect(tokens[0]).toMatchObject({ type: 'IDENT', value: 'first\r\nsecond', raw: literal,
+            start: { idx: 0, line: 1, col: 1 }, end: { idx: literal.length, line: 2 } });
+        expect(tokens[1]).toMatchObject({ value: 'SELECT', start: { idx: literal.length + 2, line: 3, col: 1 } });
+    });
+
     it('parses ANSI-style `"col"` identifiers (PostgreSQL / SQLite)', () => {
         const { tokens } = tok(`"my col"`);
         expect(tokens[0]).toMatchObject({ type: 'IDENT', value: 'my col' });

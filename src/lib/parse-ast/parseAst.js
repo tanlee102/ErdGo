@@ -1,5 +1,5 @@
 import { tokenize } from './tokenize.js';
-import { detectSqlDialectProfile, getSqlDialectProfile, normalizeSqlDialect } from '../sqlDialectProfiles.js';
+import { detectSqlDialectProfileFromTokens, getSqlDialectProfile, normalizeSqlDialect } from '../sqlDialectProfiles.js';
 
 /**
  * Keywords that, when seen immediately after a token like `KEY`/`INDEX` in a
@@ -219,7 +219,9 @@ export function parseAST(sql, options = {}) {
     const { tokens, errors: tokenErrors } = tokenize(sql, { lowercaseIdentifiers: false, skipComments: true });
     const parseOptions = typeof options === 'string' ? { dialect: options } : options || {};
     const requestedDialect = normalizeSqlDialect(parseOptions.dialect || 'auto');
-    const detectedDialect = requestedDialect === 'auto' ? detectSqlDialectProfile(sql) : null;
+    // Detection reads the same default token stream and lexical errors. A
+    // second tokenizer pass would allocate the whole script again for Auto.
+    const detectedDialect = requestedDialect === 'auto' ? detectSqlDialectProfileFromTokens({ tokens, errors: tokenErrors }) : null;
     const dialect = requestedDialect === 'auto' ? detectedDialect.profile.id : requestedDialect;
     const dialectProfile = getSqlDialectProfile(dialect);
     let idx = 0;
@@ -653,7 +655,7 @@ export function parseAST(sql, options = {}) {
         return references;
     }
 
-    function readParenContent() {
+    function readParenContent(preserveQuotedIdentifiers = false) {
         const start = expect('PUNC', '(');
         if (!start) return null;
         let depth = 1;
@@ -679,7 +681,7 @@ export function parseAST(sql, options = {}) {
             // `CHECK (x = 'ok')` into `x = ok` — silently corrupting the
             // expression text the renderer surfaces. Use `raw` for strings
             // so quotes (and any escape sequences) round-trip.
-            if (tok.type === 'STRING') {
+            if (tok.type === 'STRING' || preserveQuotedIdentifiers && isQuotedIdentifierToken(tok)) {
                 parts.push(tok.raw);
                 continue;
             }
@@ -720,7 +722,9 @@ export function parseAST(sql, options = {}) {
         parenthesesClose: /\s*\)/g,
         comma: /\s*,\s*/g,
         dot: /\s*\.\s*/g,
-        operators: /\s*(>=|<=|<>|=|>|<|\+|\-|\*|\/)\s*/g,
+        // Match the lexer's compound operators before their component
+        // characters: spacing `->>` or `!=` piecemeal changes valid SQL.
+        operators: /\s*(->>|#>>|!~\*|<=>|>=|<=|<>|!=|\|\||::|->|@>|<@|\?\||\?&|#>|&&|<<|>>|~\*|!~|=|>|<|\+|\-|\*|\/)\s*/g,
         multipleSpaces: /\s+/g,
         arrayBracketsOpen: /\s*\[\s*/g,
         arrayBracketsClose: /\s*\]\s*/g,
@@ -756,13 +760,40 @@ export function parseAST(sql, options = {}) {
      *   applyNaturalSpacing('a + b * c')          // → 'a + b * c'
      *   applyNaturalSpacing('name :: text')       // → 'name::text'  (PG cast)
      */
-    function applyNaturalSpacing(text) {
+    function applyNaturalSpacing(text, preserveQuotedIdentifiers = false) {
+        const source = String(text || '');
+        // The source may itself contain an identifier such as
+        // __SQL_LITERAL_0__. Never replace source text as if it were a marker.
+        let placeholderPrefix = '__SQL_LITERAL_';
+        while (source.includes(placeholderPrefix)) placeholderPrefix += '_';
         const stringLiterals = [];
-        const protectedText = String(text || '').replace(/'(?:''|\\'|[^'])*'|"(?:""|[^"])*"/g, (literal) => {
-            const placeholder = `__SQL_LITERAL_${stringLiterals.length}__`;
+        const protectLiteral = literal => {
+            const placeholder = `${placeholderPrefix}${stringLiterals.length}__`;
             stringLiterals.push(literal);
             return placeholder;
-        });
+        };
+        let dollarProtectedSource = source;
+        if (source.includes('$')) {
+            // Let the lexer own dollar-tag boundaries, including ordinary
+            // quotes or different dollar tags inside the literal. Protect only
+            // complete strings so unfinished-source recovery stays unchanged.
+            const { tokens: expressionTokens } = tokenize(source, { skipComments: true });
+            const parts = [];
+            let cursor = 0;
+            for (const token of expressionTokens) {
+                if (token.type !== 'STRING' || !token.raw.startsWith('$')) continue;
+                const tagEnd = token.raw.indexOf('$', 1);
+                const tag = token.raw.slice(0, tagEnd + 1);
+                if (tagEnd < 1 || token.raw.length < tag.length * 2 || !token.raw.endsWith(tag)) continue;
+                parts.push(source.slice(cursor, token.start.idx), protectLiteral(token.raw));
+                cursor = token.end.idx;
+            }
+            if (cursor) dollarProtectedSource = parts.join('') + source.slice(cursor);
+        }
+        const quotedValues = preserveQuotedIdentifiers
+            ? /'(?:''|\\'|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\]/g
+            : /'(?:''|\\'|[^'])*'|"(?:""|[^"])*"/g;
+        const protectedText = dollarProtectedSource.replace(quotedValues, protectLiteral);
         // Apply natural spacing rules with cached regex patterns
         const spaced = protectedText
             .replace(SPACING_PATTERNS.parenthesesOpen, '(')
@@ -780,7 +811,7 @@ export function parseAST(sql, options = {}) {
             // so binary operators like "10 * 2 + 1" are NOT collapsed to "10 * 2 +1".
             .replace(/(^|[(,=])\s*([+\-])\s+(\d)/g, '$1$2$3')
             .trim();
-        return spaced.replace(/__SQL_LITERAL_(\d+)__/g, (_match, index) => stringLiterals[Number(index)] || '');
+        return spaced.replace(new RegExp(`${placeholderPrefix}(\\d+)__`, 'g'), (_match, index) => stringLiterals[Number(index)] || '');
     }
 
     function tokenText(tok) {
@@ -1349,7 +1380,7 @@ export function parseAST(sql, options = {}) {
         // Parse any remaining CHECK constraints at table level
         while (peek() && peek().type === 'KW' && String(peek().value).toUpperCase() === 'CHECK') {
             next(); // consume CHECK
-            const checkExpr = readParenContent();
+            const checkExpr = readParenContent(true);
             if (checkExpr) {
                 tableConstraints.push({ name: null, kind: 'check', expression: checkExpr.trim() });
             }
@@ -1611,7 +1642,7 @@ export function parseAST(sql, options = {}) {
             // This is a table-level CHECK constraint
             const tmp = makeTempParser(entryTokens, context);
             tmp.next(); // consume CHECK
-            const checkExpr = tmp.readParenContentSpaced();
+            const checkExpr = tmp.readParenContentSpaced(true);
             return { type: 'constraint', value: { name: null, kind: 'check', expression: checkExpr ? checkExpr.trim() : null } };
         }
 
@@ -1634,7 +1665,7 @@ export function parseAST(sql, options = {}) {
                 }
                 if (k === 'CHECK') {
                     tmp.next(); // consume CHECK
-                    const checkExpr = tmp.readParenContentSpaced();
+                    const checkExpr = tmp.readParenContentSpaced(true);
                     const constraint = { name: nm, kind: 'check', expression: checkExpr ? checkExpr.trim() : null };
                     attachHiddenMeta(constraint, 'nameParts', nmInfo ? [nmInfo] : []);
                     return { type: 'constraint', value: constraint };
@@ -1911,7 +1942,7 @@ export function parseAST(sql, options = {}) {
                 }
                 return parts.join('');
             },
-            readParenContentSpaced() {
+            readParenContentSpaced(preserveQuotedIdentifiers = false) {
                 // Read content within parentheses and apply natural spacing (temp parser version)
                 const start = this.expect('PUNC', '(');
                 if (!start) return null;
@@ -1935,12 +1966,13 @@ export function parseAST(sql, options = {}) {
                         continue;
                     }
 
-                    // Use raw for strings to preserve quotes
-                    const tokenValue = t.type === 'STRING' ? t.raw : t.value;
+                    // CHECK binding needs the original quoted identifier
+                    // identity as well as quoted string values.
+                    const tokenValue = t.type === 'STRING' || preserveQuotedIdentifiers && isQuotedIdentifierToken(t) ? t.raw : t.value;
                     parts.push(tokenValue);
                 }
 
-                return applyNaturalSpacing(parts.join(' '));
+                return applyNaturalSpacing(parts.join(' '), preserveQuotedIdentifiers);
             },
 
             parseColumnDefinitionForEntry() {
@@ -2207,7 +2239,7 @@ export function parseAST(sql, options = {}) {
                         }
                         if (kw === 'CHECK') {
                             this.next();
-                            column.check = this.readParenContentSpaced();
+                            column.check = this.readParenContentSpaced(true);
                             continue;
                         }
                         if (kw === 'REFERENCES') {
@@ -2692,7 +2724,7 @@ export function parseAST(sql, options = {}) {
                     }
                     if (k === 'CHECK') {
                         next();
-                        const checkExpr = readParenContent();
+                        const checkExpr = readParenContent(true);
                         if (checkExpr) {
                             pushAlter({ action: 'add_check', name: conName, nameParts: conNameInfo ? [conNameInfo] : [], expression: checkExpr.trim() });
                         }

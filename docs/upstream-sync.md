@@ -1,5 +1,18 @@
 # Upstream synchronization notes
 
+## November 28, 2026 — SQL workspace update
+
+Synced SQL-to-ERD, Data View, and Query View improvements through the November reference snapshot. The SQL editor now has an Explorer for folders, file-scoped editing tools, and ZIP export. The canvas adds notes, grid and alignment preferences, and table search. Data View validates row changes and imports before adding SQL statements. Query View uses the same grid in read-only mode, and both views benefit from SQLite and SQL correctness fixes.
+
+This update uses the existing version 1 browser store and preserves the saved canvas and workspace state. The first save adopts the new local document ID without reloading live state. The XLSX reader is used for importing rows into an existing SQL table. The reference repository was inspected read-only.
+
+### Validation
+
+- `npm run check` on Node.js 24 passed lint, 7,482 tests, and the production build.
+- All 12 production-preview browser workflows passed, including local save and reload, Explorer ZIP export, Data and Query, canvas notes, and a mocked Gemini retry.
+- The dependency audit reported zero vulnerabilities. The lockfile dry run passed.
+- All 1,523 fingerprinted reference files and the reference Git state matched the pre-update snapshot.
+
 ## October 24, 2026 — SQL-only update
 
 This repository is SQL to ERD only. The update ports the current reference SQL editor and canvas improvements: visual table groups, locally generated sample data, worker-backed local Monaco with editable source fallback and retry, renderer startup/DPR/text/culling changes, minimap/export bounds, panel resizing, and Data View INSERT caching. Parser and schema-conversion code already matched the reference.

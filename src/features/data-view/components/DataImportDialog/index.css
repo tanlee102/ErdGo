@@ -1,0 +1,71 @@
+/* Local import review: compact themed controls and contained worksheet/mapping previews. */
+.data-import-overlay { position: fixed; inset: 0; z-index: 12000; display: grid; place-items: center; padding: 16px; background: rgba(15, 23, 42, .42); }
+.data-import-dialog { --import-border: color-mix(in srgb, var(--dialog-bdr) 75%, var(--dialog-bg)); width: min(740px, 100%); max-height: min(90dvh, 820px); display: flex; flex-direction: column; overflow: hidden; background: var(--dialog-bg); color: var(--color-text); border: 1px solid var(--import-border); border-radius: 6px; box-shadow: 0 12px 38px rgba(15, 23, 42, .15); font-family: var(--font-sans); font-size: 12px; }
+.data-import-dialog:focus { outline: none; }
+.data-import-header { display: flex; align-items: flex-start; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--import-border); }
+.data-import-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; border-radius: 5px; background: var(--button-bg); color: var(--action-color); }
+.data-import-header > div { min-width: 0; }
+.data-import-header h2 { margin: 0 0 4px; font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
+.data-import-header p { margin: 0; color: var(--muted); line-height: 1.5; font-size: 11px; }
+.data-import-dialog :is(button, input, select, textarea) { font: inherit; }
+.data-import-dialog button { min-height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 11px; border: 1px solid var(--import-border); border-radius: 5px; background: var(--button-bg); color: var(--action-color); cursor: pointer; }
+.data-import-dialog button:hover:not(:disabled) { border-color: var(--action-hover-border); }
+.data-import-dialog button:disabled { opacity: .5; cursor: default; }
+.data-import-dialog .data-import-close { width: 34px; padding: 0; margin: -3px -5px -3px auto; flex: none; border: 0; background: transparent; color: var(--muted); }
+.data-import-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px; }
+.data-import-config { min-width: 0; border: 0; padding: 0; margin: 0; }
+.data-import-source { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px; border: 1px dashed var(--action-border); border-radius: 5px; background: var(--button-bg); }
+.data-import-source.is-dragging { border-color: var(--theme-color); background: color-mix(in srgb, var(--theme-color) 7%, var(--dialog-bg)); }
+.data-import-source > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.data-import-source strong { overflow-wrap: anywhere; font-weight: 600; }
+.data-import-source span { color: var(--muted); font-size: 11px; }
+.data-import-source button { flex: none; }
+.data-import-file { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.data-import-paste { margin-top: 12px; }
+.data-import-paste summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+.data-import-paste label { display: flex; flex-direction: column; gap: 7px; margin: 12px 0 8px; color: var(--muted); font-size: 11px; }
+.data-import-paste textarea { resize: vertical; min-height: 80px; max-height: 260px; font-family: var(--font-mono, monospace); }
+.data-import-dialog :is(select, textarea) { width: 100%; min-width: 0; padding: 8px 9px; box-sizing: border-box; border: 1px solid var(--import-border); border-radius: 5px; background: var(--dialog-bg); color: var(--action-color); }
+.data-import-dialog :focus-visible { outline: 1px solid var(--focus-outline); outline-offset: 2px; }
+.data-import-dialog :is(select, textarea):focus { outline: none; border-color: var(--focus-outline); box-shadow: 0 0 0 1px color-mix(in srgb, var(--focus-outline) 10%, transparent); }
+.data-import-options { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; margin: 18px 0; }
+.data-import-options label { display: flex; flex-direction: column; gap: 7px; min-width: 150px; flex: 1; color: var(--muted); font-size: 11px; }
+.data-import-options .data-import-checkbox { flex-direction: row; align-items: center; gap: 6px; flex: none; padding-bottom: 8px; min-width: 0; color: var(--color-text); }
+.data-import-checkbox input { margin: 0; accent-color: var(--theme-color); }
+.data-import-mapping-heading, .data-import-preview-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
+.data-import-dialog h3 { margin: 0; font-size: 12px; font-weight: 600; }
+.data-import-mapping-heading > span, .data-import-preview-heading > span { color: var(--muted); font-size: 11px; }
+.data-import-help { margin: 8px 0 12px; color: var(--muted); font-size: 11px; line-height: 1.65; }
+.data-import-mapping { border: 1px solid var(--import-border); border-radius: 5px; overflow: hidden; }
+.data-import-column { display: grid; grid-template-columns: minmax(0, 1fr) minmax(130px, 1.2fr); align-items: center; gap: 16px; padding: 9px 12px; border-bottom: 1px solid var(--import-border); }
+.data-import-column:last-child { border-bottom: 0; }
+.data-import-column > span { min-width: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.data-import-column strong { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; font-weight: 500; }
+.data-import-column small { font-size: 10px; color: var(--muted); }
+.data-import-column .data-import-required { color: var(--color-text); font-weight: 400; border-radius: 3px; background: var(--button-bg); padding: 2px 4px; }
+.data-import-notice, .data-import-error { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--import-border); border-radius: 5px; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.data-import-error { background: #dc646410; border-color: #dc6464; }
+.data-import-preview-heading { margin: 18px 0 10px; }
+.data-import-grid { max-width: 100%; overflow: auto; border: 1px solid var(--import-border); border-radius: 5px; }
+.data-import-grid table { width: 100%; border-collapse: collapse; text-align: left; font-size: 11px; }
+.data-import-grid th, .data-import-grid td { max-width: 220px; padding: 9px 11px; border-bottom: 1px solid var(--import-border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.data-import-grid th { font-weight: 600; background: var(--button-bg); }
+.data-import-grid tbody tr:last-child td { border-bottom: 0; }
+.data-import-grid em { color: var(--muted); font-size: 10px; }
+.data-import-footer { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 16px; border-top: 1px solid var(--import-border); }
+.data-import-footer > span { max-width: 330px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.data-import-footer > div { display: flex; flex: none; gap: 8px; }
+.data-import-dialog .data-import-primary { background: var(--theme-color); border-color: var(--theme-color); color: white; }
+@media (max-width: 560px) {
+    .data-import-overlay { padding: 8px; }
+    .data-import-dialog { max-height: calc(100dvh - 16px); }
+    .data-import-header, .data-import-scroll { padding: 12px; }
+    .data-import-icon { display: none; }
+    .data-import-source { flex-direction: column; align-items: stretch; }
+    .data-import-source button { align-self: flex-start; }
+    .data-import-column { gap: 10px; padding: 9px; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); }
+    .data-import-dialog :is(select, button) { min-height: 38px; }
+    .data-import-options .data-import-checkbox { min-height: 32px; padding-bottom: 0; }
+    .data-import-footer { align-items: stretch; flex-direction: column; gap: 9px; padding: 12px 12px max(12px, env(safe-area-inset-bottom)); }
+    .data-import-footer > div { justify-content: flex-end; }
+}

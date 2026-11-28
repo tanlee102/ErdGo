@@ -3,14 +3,18 @@ import { normalizedSqlColumnType } from '../sqlColumnTypes.js';
 import { chooseColumnActionSide } from './columnActionPlacement.js';
 
 const svgNS = 'http://www.w3.org/2000/svg';
+// Match the fixed CSS Add control; the short gap remains traversable on hover.
+const ADD_SIZE = 24;
+const ADD_GAP = 3;
 const icons = { remove: '<path d="M18 6 6 18M6 6l12 12"/>', add: '<path d="M12 5v14M5 12h14"/>' };
 const icon = (kind) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[kind]}</svg>`;
 
 /** Controls use CSS coordinates; the runtime supplies its DPR-adjusted camera. */
-export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables, getColumns, getCamera, hitField, onEdit, dialect, getColumnOptions, hasExistingEndpoint, getConnectorSideCounts, getColumnLabelSides, onSelectTable, appearance = {} }) {
+export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables, getColumns, getCamera, hitField, onEdit, dialect, getColumnOptions, getRelationshipTargets, hasExistingEndpoint, getConnectorSideCounts, getColumnLabelSides, onSelectTable, headerActionsAlwaysVisible = true, appearance = {} }) {
     const host = canvas.parentElement;
     const root = document.createElement('div');
     root.className = 'erd-schema-controls'; root.dataset.erdSchemaControls = 'true'; root.hidden = true;
+    root.dataset.addColumnHoverOnly = String(headerActionsAlwaysVisible === false);
     for (const [key, value] of Object.entries(appearance)) root.style.setProperty(`--erd-schema-${key}`, value);
     const overlay = document.createElementNS(svgNS, 'svg');
     overlay.classList.add('erd-schema-drag-preview'); overlay.setAttribute('aria-hidden', 'true'); overlay.hidden = true;
@@ -81,6 +85,14 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
         if (disposed) return;
         if (!result.ok) { status.textContent = result.message; status.dataset.valid = 'false'; status.hidden = false; }
     }
+    function* sqlKeyCandidates(source) {
+        const sourceType = normalizedSqlColumnType(source, dialect);
+        for (const node of getTables()) for (const candidate of node.columns) {
+            if ((candidate.pk || candidate.constraints.includes('UQ')) && normalizedSqlColumnType(candidate, dialect) === sourceType) {
+                yield { table: node.name, column: candidate.name, type: candidate.type };
+            }
+        }
+    }
     function showForm(column) {
         closeDrag(); closeForm();
         const owner = table.name;
@@ -111,17 +123,17 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
             populateKeys = async () => {
                 const currentForm = form; const openingFocus = document.activeElement;
                 const choices = document.createDocumentFragment(); let revision; let deadline = performance.now() + 8;
-                for (const node of getTables()) for (const candidate of node.columns) {
-                    if ((!candidate.pk && !candidate.constraints.includes('UQ')) || normalizedSqlColumnType(candidate, dialect) !== normalizedSqlColumnType(column, dialect)) continue;
+                const candidates = getRelationshipTargets ? getRelationshipTargets(owner, column.name) : sqlKeyCandidates(column);
+                for (const candidate of candidates) {
                     if (performance.now() >= deadline) { await new Promise((resolve) => setTimeout(resolve, 0)); deadline = performance.now() + 8; }
                     if (disposed || form !== currentForm) return;
-                    const to = { table: node.name, column: candidate.name };
+                    const to = { table: candidate.table, column: candidate.column };
                     const nextAction = { kind: 'add-relationship', from: { table: owner, column: column.name }, to };
                     const result = edit(nextAction, { preview: true });
                     if (revision && result.revision !== revision) { error.textContent = 'SQL changed. Reopen this field to refresh its keys.'; update(); return; }
                     revision ||= result.revision;
                     if (!result.ok) continue;
-                    const option = document.createElement('option'); option.value = JSON.stringify(to); option.textContent = `${node.name}.${candidate.name} · ${candidate.type}`; choices.append(option);
+                    const option = document.createElement('option'); option.value = JSON.stringify(to); option.textContent = `${to.table}.${to.column} · ${candidate.type}`; choices.append(option);
                 }
                 if (disposed || form !== currentForm) return;
                 select.replaceChildren(choices); select.disabled = !select.options.length; submit.disabled = select.disabled;
@@ -133,13 +145,15 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
         } else {
             const name = input('Column name', 'e.g. customer_id', 'Name'); name.maxLength = 128;
             const options = getColumnOptions?.(table) || {};
-            const defaultDefinition = options.strict || dialect === 'sqlite' ? 'TEXT' : 'VARCHAR(255)';
+            const defaultDefinition = options.defaultDefinition ?? (options.strict || dialect === 'sqlite' ? 'TEXT' : 'VARCHAR(255)');
             const definition = input('Column type and options', defaultDefinition, 'Type & options'); definition.maxLength = 1000;
             definition.value = defaultDefinition; focus = name;
-            if (options.strict) {
-                const types = document.createElement('datalist'); types.id = 'erd-strict-column-types';
-                for (const value of ['INTEGER', 'INT', 'REAL', 'TEXT', 'BLOB', 'ANY']) { const option = document.createElement('option'); option.value = value; types.append(option); }
-                definition.setAttribute('list', types.id); definition.title = 'SQLite STRICT types: INTEGER, INT, REAL, TEXT, BLOB, ANY'; fields.append(types);
+            const suggestions = options.strict ? ['INTEGER', 'INT', 'REAL', 'TEXT', 'BLOB', 'ANY'] : options.types;
+            if (suggestions?.length) {
+                const types = document.createElement('datalist'); types.id = options.strict ? 'erd-strict-column-types' : 'erd-designer-column-types';
+                for (const value of suggestions) { const option = document.createElement('option'); option.value = value; types.append(option); }
+                definition.setAttribute('list', types.id); fields.append(types);
+                if (options.strict) definition.title = 'SQLite STRICT types: INTEGER, INT, REAL, TEXT, BLOB, ANY';
             }
             action = () => ({ kind: 'add-column', table: owner, column: name.value, definition: definition.value });
         }
@@ -182,7 +196,7 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
                 remove.addEventListener('click', async () => { remove.disabled = true; await edit({ kind: 'remove-column', table: sourceTable.name, column: column.name }); if (!disposed) remove.disabled = false; });
                 actions.append(connect, remove); root.append(actions);
             });
-            const add = button(`Add column to ${table.name}`, icon('add'), 'erd-schema-add'); add.dataset.addColumn = 'true'; add.addEventListener('click', () => showForm()); root.append(add);
+            const add = button(`Add column to ${table.name}`, icon('add'), 'erd-schema-add'); add.dataset.addColumn = 'true'; add.dataset.hover = 'false'; add.addEventListener('click', () => showForm()); root.append(add);
         }
         const corner = localPoint(table.x + table.width / 2, table.y - table.height / 2);
         root.style.setProperty('--erd-table-css-width', `${table.width * camera.zoom}px`);
@@ -213,7 +227,7 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
             row.hidden = !side;
         });
         const add = root.querySelector('[data-add-column]');
-        add.style.top = `${table.height * camera.zoom + 3}px`; add.style.right = '0';
+        add.style.top = `${table.height * camera.zoom + ADD_GAP}px`; add.style.right = '0';
         if (lastPointer) updateHover(lastPointer);
         if (form) {
             const parent = host.getBoundingClientRect(); const width = Math.max(0, Math.min(304, rect.width - 16));
@@ -247,6 +261,23 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
         const rail = action?.dataset.side === 'right' ? x > right && x <= right + width : x < corner.x && x >= corner.x - width;
         const row = actionRow && root.contains(actionRow) ? Number(actionRow.dataset.row) : inside || (action && rail) ? candidate : -1;
         root.querySelectorAll('[data-row]').forEach((element) => { element.dataset.hover = String(Number(element.dataset.row) === row); });
+        const add = root.querySelector('[data-add-column]');
+        const columns = getColumns(table);
+        const bottom = corner.y + table.height * camera.zoom;
+        const lastRow = inside && (columns.length ? candidate === columns.length - 1 : y >= corner.y && y <= bottom);
+        // Keep the revealed button reachable across its 3px gap. Its hidden
+        // box cannot reveal itself when the pointer approaches from elsewhere.
+        const addTarget = event.target?.closest?.('[data-add-column]');
+        // update() replays the last pointer after camera changes. A cached
+        // event target alone cannot keep a button hovered after it has moved.
+        const overAdd = addTarget === add && root.contains(addTarget) && x >= right - ADD_SIZE && x <= right
+            && y >= bottom + ADD_GAP && y <= bottom + ADD_GAP + ADD_SIZE;
+        const bridge = add.dataset.hover === 'true' && inside && y >= bottom && y <= bottom + ADD_GAP + ADD_SIZE;
+        add.dataset.hover = String(lastRow || overAdd || bridge);
+    }
+    function clearHover() {
+        lastPointer = null;
+        root.querySelectorAll('[data-row], [data-add-column]').forEach(element => { element.dataset.hover = 'false'; });
     }
     listen(canvas, 'pointerdown', (event) => {
         lastPointer = { clientX: event.clientX, clientY: event.clientY };
@@ -276,11 +307,14 @@ export function createCanvasSchemaControls({ canvas, getSelectedTable, getTables
         else canvas.classList.toggle('erd-schema-edge-hover', event.target === canvas && Boolean(edgeAt(event)));
     });
     listen(canvas, 'pointerleave', () => canvas.classList.remove('erd-schema-edge-hover'));
+    // Touch has no persistent hover: tapping the last row must leave its Add
+    // affordance reachable after contact ends. The next outside action clears it.
+    listen(host, 'pointerleave', (event) => { if (event.pointerType !== 'touch') clearHover(); });
     listen(window, 'pointerup', (event) => { void finishDrag(event); });
     listen(window, 'pointercancel', (event) => { if (drag?.pointerId === event.pointerId) void finishDrag(event, true); });
-    listen(window, 'blur', closeDrag);
+    listen(window, 'blur', () => { closeDrag(); clearHover(); });
     listen(document, 'keydown', (event) => { if (event.key === 'Escape' && drag) { event.preventDefault(); void finishDrag(event, true); } });
-    listen(document, 'pointerdown', (event) => { if (!root.contains(event.target)) { closeForm(); if (!drag) status.hidden = true; } });
+    listen(document, 'pointerdown', (event) => { if (!root.contains(event.target)) { closeForm(); if (!drag) status.hidden = true; if (event.target !== canvas) clearHover(); } });
     canvas.classList.remove('erd-schema-edge-hover', 'erd-schema-edge-dragging');
     return { update, dispose() { disposed = true; abort.abort(); root.remove(); overlay.remove(); status.remove(); drag = null; canvas.classList.remove('erd-schema-edge-hover', 'erd-schema-edge-dragging'); } };
 }

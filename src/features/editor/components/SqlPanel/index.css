@@ -346,6 +346,12 @@
     height: 20px;
     flex: 0 0 20px;
 }
+.panel-actions-menu .new-sql-file-icon {
+    width: 18px;
+    height: 18px;
+    flex-basis: 18px;
+    margin-inline: 1px;
+}
 
 .panel-actions-menu svg path {
     fill: currentColor;
@@ -357,7 +363,7 @@
     stroke: currentColor;
 }
 
-.panel-actions-menu .import-sql-icon path {
+.panel-actions-menu :is(.import-sql-icon, .export-sql-icon, .new-sql-file-icon) path {
     fill: none;
 }
 
@@ -1055,13 +1061,17 @@
     width: 25px;
     height: 25px;
 }
+.action-btn .new-sql-file-icon {
+    width: 22px;
+    height: 22px;
+}
 .action-btn svg path,
 .action-btn svg line {
     stroke: currentColor;
     fill: currentColor;
 }
 
-.action-btn .import-sql-icon path {
+.action-btn :is(.import-sql-icon, .export-sql-icon, .new-sql-file-icon) path {
     fill: none;
 }
 
@@ -1672,3 +1682,37 @@
         background-color: transparent;
     }
 }
+
+/* Folders project the SQL tabs beside the editor; the execution strip stays visible. */
+.sql-workspace-tabs { display: flex; align-items: stretch; flex-shrink: 0; min-width: 0; border-bottom: 1px solid var(--border); }
+.sql-workspace-tabs > .sql-tabs-bar { flex: 1; min-width: 0; border-bottom: 0; }
+.sql-explorer-toggle { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 0 9px; border: 0; border-right: 1px solid var(--border); background: var(--panel-header-bg); color: var(--muted); font: 11px var(--font-sans); cursor: pointer; }
+.sql-explorer-toggle:hover { background: var(--button-bg); color: var(--foreground); }
+.sql-explorer-toggle.active { background: color-mix(in srgb, var(--theme-color) 12%, var(--panel-header-bg)); color: var(--theme-color); box-shadow: inset 0 -2px var(--theme-color); }
+.sql-explorer-toggle:focus-visible { outline: 1px solid var(--focus-outline); outline-offset: -2px; }
+.sql-explorer-toggle:disabled { opacity: .45; cursor: default; }
+.sql-editing-area { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; container: sql-editing / inline-size; }
+.sql-editor-content { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.sql-file-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: 0 0 30px; min-width: 0; padding: 0 6px 0 12px; border-bottom: 1px solid var(--border); background: var(--panel-header-bg); color: var(--muted); font: 11px var(--font-sans); }
+.sql-file-toolbar-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sql-file-toolbar-name > svg { flex-shrink: 0; }
+.sql-file-toolbar-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sql-file-toolbar-actions { display: flex; align-items: center; gap: 2px; }
+.sql-file-toolbar-actions button { display: grid; place-items: center; width: 26px; height: 24px; padding: 4px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; }
+.sql-file-toolbar-actions button:hover:not(:disabled) { background: var(--button-bg); color: var(--foreground); }
+.sql-file-toolbar-actions button[aria-pressed='true'] { color: var(--theme-color); background: color-mix(in srgb, var(--theme-color) 10%, var(--panel-header-bg)); }
+.sql-file-toolbar-actions button:focus-visible { outline: 1px solid var(--focus-outline, var(--theme-color)); outline-offset: -1px; }
+.sql-file-toolbar-actions button:disabled { opacity: .4; cursor: default; }
+.sql-file-toolbar-actions svg { width: 15px; height: 15px; }
+/* Slightly larger edit glyphs retain the same centered button bounds. */
+.sql-file-toolbar-actions .sql-file-toolbar-edit-action { padding: 0; }
+.sql-file-toolbar-actions .sql-file-toolbar-edit-action svg { width: 17px; height: 17px; }
+.sql-editing-area > .sql-explorer { max-width: min(calc(100% - 160px), 360px); }
+.sql-explorer-loading { width: 220px; max-width: 45%; padding: 10px; box-sizing: border-box; color: var(--muted); font-size: 12px; }
+.sql-explorer-backdrop { display: none; }
+@container sql-editing (max-width: 420px) {
+    .sql-editing-area > .sql-explorer, .sql-explorer-loading { position: absolute; inset: 0 auto 0 0; max-width: min(80%, 360px); z-index: 26; box-shadow: 4px 0 12px #0001; }
+    .sql-explorer-backdrop { display: block; position: absolute; inset: 0; z-index: 25; border: 0; background: #0001; cursor: default; }
+}
+@media (max-width: 600px) { .sql-explorer-toggle span { display: none; } }
+.sql-export-loading .modal-content { animation: none; }

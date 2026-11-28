@@ -323,6 +323,11 @@ export function inferRelationships(schema) {
         .filter((table) => table && typeof table.name === 'string' && Array.isArray(table.columns))
         .map((table) => ({ ...table, columns: table.columns.filter((column) => column && typeof column.name === 'string') }))
         .sort((left, right) => compareText(left.name, right.name));
+    // Target eligibility is stable for this inference run. Retain each table's
+    // key order while avoiding a full target-column scan for every source.
+    // Keep this preparation local so later schema edits are always observed,
+    // and defer it when explicit FKs cover every source column.
+    let targets = null;
     const usedSources = explicitSourceEndpoints(schema?.relations);
     const proposalsBySource = new Map();
 
@@ -332,8 +337,9 @@ export function inferRelationships(schema) {
             if (usedSources.has(sourceKey)) return;
 
             const proposals = [];
-            tables.forEach((targetTable) => {
-                getTargetKeys(targetTable).forEach((targetKey) => {
+            targets ||= tables.map((table) => ({ table, keys: getTargetKeys(table) }));
+            targets.forEach(({ table: targetTable, keys }) => {
+                keys.forEach((targetKey) => {
                     if (sourceTable.name === targetTable.name && sourceColumn.name === targetKey.column.name) return;
                     const proposal = buildProposal(sourceTable, sourceColumn, targetTable, targetKey);
                     if (proposal && proposal.confidence >= 75) proposals.push(proposal);

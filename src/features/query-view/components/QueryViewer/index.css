@@ -140,8 +140,9 @@
 .qv-input-bar {
     flex-shrink: 0;
     background: var(--panel-bg);
-    border-bottom: 1px solid var(--border);
 }
+.qv-input-bar[style] .qv-editor-shell { height: 100%; }
+.qv-result > .dg, .qv-result > .qv-empty { min-height: 0; }
 
 .qv-editor-shell {
     width: 100%;
@@ -203,6 +204,12 @@
     color: var(--muted);
     white-space: nowrap;
 }
+.qv-result .dg-toolbar { background: var(--panel-header-bg); }
+.qv-result-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.qv-result-summary .qv-result-title { margin-right: 2px; }
+.qv-result-summary .qv-result-stat { min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.qv-result-summary .qv-result-stat + .qv-result-stat::before { content: '·'; margin-right: 6px; }
+.qv-result .qv-export { font-size: 11px; }
 
 .qv-table-wrap {
     flex: 1;
@@ -370,3 +377,6 @@
         flex-wrap: wrap;
     }
 }
+
+/* Keep previous results useful while making their relation to edited SQL explicit. */
+.qv-result-stale { flex-shrink: 0; margin: 0; padding: 7px 12px; color: var(--muted); background: var(--panel-header-bg); border-bottom: 1px solid var(--border); font-size: 11px; line-height: 1.5; }

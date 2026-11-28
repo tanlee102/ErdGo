@@ -12,7 +12,7 @@
     padding: 6px 8px;
     border: 1px solid var(--action-border);
     border-radius: 6px;
-    background: var(--button-bg);
+    background: var(--panel-bg);
     color: var(--foreground);
     box-shadow: 0 4px 14px rgb(0 0 0 / 14%);
     font: 11px/1.45 var(--font-sans);

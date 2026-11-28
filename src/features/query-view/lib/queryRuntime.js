@@ -37,6 +37,19 @@ import {
     unique,
 } from './queryTokens.js';
 
+// Projection affinities belong to one result's columns, never its serialized
+// shape. Clones/set operations retain that array; weak keys release completed
+// results without caching mutable source rows or adding public properties.
+const sqliteProjectionTypes = new WeakMap();
+// Scalar subqueries retain the type of their one projected expression. Record
+// only metadata after evaluation: never replay a subquery to infer its type,
+// cache a correlated row, or add fields to the parsed/public result shape.
+const sqliteScalarProjectionTypes = new WeakMap();
+// JavaScript numbers do not distinguish SQLite INTEGER from an integral REAL.
+// Retain that distinction only for the current arithmetic expression result,
+// so a parent division never truncates a REAL produced by its child.
+const sqliteIntegerExpressionResults = new WeakMap();
+
 export function executeSelectQuery({ tables, query }) {
     const sql = typeof query === 'string' ? query.trim() : '';
     if (!sql) return emptyResult();
@@ -73,7 +86,10 @@ function executeQueryTokens(tables, tokens, outerContext = null) {
         executed.push({ ...part, result });
     }
 
-    for (let i = 1; i < executed.length;) {
+    // SQLite groups compound SELECTs left-to-right. Other dialects keep
+    // INTERSECT precedence; mixed/neutral sources retain that legacy policy.
+    const sqliteCompound = executed.every((part) => part.result.meta?.dialect === 'sqlite');
+    for (let i = 1; !sqliteCompound && i < executed.length;) {
         const current = executed[i];
         if (current.operator !== 'INTERSECT') {
             i++;
@@ -504,10 +520,14 @@ function executeRecursiveCte(sourceTables, cteName, cteTokens, columnAliases, ou
 
 function resultToTable(name, result, columnAliases = []) {
     const columnNames = uniqueColumnNames(result.columns.map((column, index) => columnAliases[index] || column.label || `column_${index + 1}`));
+    const sqlite = result.meta?.dialect === 'sqlite';
+    const sqliteTypes = sqlite ? sqliteProjectionTypes.get(result.columns) : null;
     return {
         name,
         dialect: result.meta?.dialect || 'auto',
-        columns: columnNames.map((columnName) => ({ name: columnName, type: 'QUERY' })),
+        // An untyped SQLite expression has no affinity. QUERY is a legitimate
+        // NUMERIC-affinity declared type there, so it cannot be a sentinel.
+        columns: columnNames.map((columnName, index) => ({ name: columnName, type: sqlite ? sqliteTypes?.[index] || '' : 'QUERY' })),
         rows: result.rows.map((row) => {
             const out = {};
             columnNames.forEach((columnName, index) => {
@@ -880,7 +900,7 @@ function runPlan(plan) {
     if (grouped) {
         const groups = buildGroups(contexts, plan.groupBy);
         const selectedGroups = plan.having ? groups.filter((group) => truthy(evaluateBoolean(plan.having, group.context, group.rows), group.context?.dialect)) : groups;
-        const projection = projectGroups(selectedGroups, plan.selectItems, plan.orderBy);
+        const projection = projectGroups(selectedGroups, plan.selectItems, plan.orderBy, getSampleContext(plan.source));
         columns = projection.columns;
         outputRows = projection.rows;
         orderContexts = selectedGroups.map((group, index) => ({ group, output: outputRows[index], windowScope: { values: projection.windowValues, index } }));
@@ -1157,19 +1177,29 @@ function createContext(entries) {
         for (const alias of aliases) {
             scopes.set(alias.toLowerCase(), entry);
         }
+        // A context is a single read snapshot. Index its row keys once rather
+        // than repeatedly enumerating a wide row for every projected column.
+        // First case-insensitive key wins exactly as getRowValue does. No
+        // cache survives this context or can hide edits before the next query.
+        const rowKeyByName = new Map();
+        if (entry.row) for (const key of Object.keys(entry.row)) {
+            const normalized = key.toLowerCase();
+            if (!rowKeyByName.has(normalized)) rowKeyByName.set(normalized, key);
+        }
         for (const column of entry.table.columns) {
+            const key = rowKeyByName.get(column.name.toLowerCase());
             columns.push({
                 table: entry.table,
                 tableName: entry.table.name,
                 alias: entry.alias,
                 columnName: column.name,
                 type: column.type || null,
-                value: entry.row ? getRowValue(entry.row, column.name) : null,
+                value: entry.row ? key ? entry.row[key] : undefined : null,
             });
         }
     }
 
-    return { entries, columns, scopes, dialect: inferContextDialect(entries) };
+    return { entries, columns, scopes, columnLookup: null, dialect: inferContextDialect(entries) };
 }
 
 function inferContextDialect(entries) {
@@ -1256,7 +1286,8 @@ function joinContexts(leftContexts, rightContexts, joinKind, on) {
 }
 
 function projectContexts(contexts, selectItems, orderBy = []) {
-    const expandedItems = expandSelectItems(selectItems, contexts[0] || getSampleContext(contexts));
+    const sample = contexts[0] || getSampleContext(contexts);
+    const expandedItems = expandSelectItems(selectItems, sample);
     const columns = expandedItems.map((item, index) => ({ key: `c${index}`, label: itemLabel(item) }));
     const subjects = contexts.map((context) => ({ context, groupRows: null }));
     const windowValues = buildWindowValues([...expandedItems.map((item) => item.expr), ...orderBy.map((item) => item.expr)], subjects);
@@ -1264,10 +1295,11 @@ function projectContexts(contexts, selectItems, orderBy = []) {
         const windowScope = { values: windowValues, index };
         return expandedItems.map((item) => evaluateScalar(item.expr, context, null, windowScope));
     });
+    rememberSqliteProjectionTypes(columns, expandedItems, sample);
     return { columns, rows, windowValues };
 }
 
-function projectGroups(groups, selectItems, orderBy = []) {
+function projectGroups(groups, selectItems, orderBy = [], sourceSample = null) {
     const sample = groups[0]?.context || null;
     const expandedItems = expandSelectItems(selectItems, sample);
     const columns = expandedItems.map((item, index) => ({ key: `c${index}`, label: itemLabel(item) }));
@@ -1277,7 +1309,13 @@ function projectGroups(groups, selectItems, orderBy = []) {
         const windowScope = { values: windowValues, index };
         return expandedItems.map((item) => evaluateScalar(item.expr, group.context, group.rows, windowScope));
     });
+    rememberSqliteProjectionTypes(columns, expandedItems, sample || sourceSample);
     return { columns, rows, windowValues };
+}
+
+function rememberSqliteProjectionTypes(columns, items, context) {
+    if (context?.dialect !== 'sqlite') return;
+    sqliteProjectionTypes.set(columns, items.map((item) => expressionSqlType(item.expr, context)));
 }
 
 function buildWindowValues(expressions, subjects) {
@@ -1320,9 +1358,14 @@ function collectWindowExpressions(expressions) {
 function evaluateRankingWindow(expr, subjects) {
     const values = Array(subjects.length).fill(null);
     const partitions = new Map();
+    // Every frame is still parsed and validated, but only value windows consume
+    // its rows. Ranking and offset windows must not copy partition prefixes.
+    const needsFrame = expr.name === 'FIRST_VALUE' || expr.name === 'LAST_VALUE';
 
     subjects.forEach((subject, index) => {
-        const partitionKey = expr.partitionBy.length === 0 ? '__all__' : expr.partitionBy.map((part) => valueKey(evaluateScalar(part, subject.context, subject.groupRows))).join('\u0001');
+        // SQL text may contain separator bytes. Encode tuple boundaries while
+        // retaining the existing type/value key semantics within each part.
+        const partitionKey = expr.partitionBy.length === 0 ? '__all__' : JSON.stringify(expr.partitionBy.map((part) => valueKey(evaluateScalar(part, subject.context, subject.groupRows))));
         if (!partitions.has(partitionKey)) partitions.set(partitionKey, []);
         partitions.get(partitionKey).push({
             index,
@@ -1341,11 +1384,14 @@ function evaluateRankingWindow(expr, subjects) {
 
         ordered.forEach((item, position) => {
             const peer = previous && sameWindowOrderValues(previous.orderValues, item.orderValues, item.subject.context?.dialect);
-            const frame = expr.frame
-                ? windowFrameEntries(expr.frame, ordered, position)
-                : expr.orderBy.length > 0
-                    ? defaultOrderedFrameEntries(ordered, position, item.subject.context?.dialect)
-                    : ordered;
+            let frame = null;
+            if (needsFrame) {
+                frame = expr.frame
+                    ? windowFrameEntries(expr.frame, ordered, position)
+                    : expr.orderBy.length > 0
+                        ? defaultOrderedFrameEntries(ordered, position, item.subject.context?.dialect)
+                        : ordered;
+            }
             if (!peer) {
                 denseRank += 1;
                 rank = position + 1;
@@ -1481,7 +1527,7 @@ function evaluateAggregateWindow(expr, subjects) {
     const partitions = new Map();
 
     subjects.forEach((subject, index) => {
-        const partitionKey = expr.partitionBy.length === 0 ? '__all__' : expr.partitionBy.map((part) => valueKey(evaluateScalar(part, subject.context, subject.groupRows))).join('\u0001');
+        const partitionKey = expr.partitionBy.length === 0 ? '__all__' : JSON.stringify(expr.partitionBy.map((part) => valueKey(evaluateScalar(part, subject.context, subject.groupRows))));
         if (!partitions.has(partitionKey)) partitions.set(partitionKey, []);
         partitions.get(partitionKey).push({
             index,
@@ -1541,7 +1587,22 @@ function expandSelectItems(selectItems, context) {
 }
 
 function duplicateColumnLabel(context, columnName) {
-    return context.columns.filter((col) => col.columnName.toLowerCase() === columnName.toLowerCase()).length > 1;
+    return lookupContextColumn(context, columnName) === null;
+}
+
+function lookupContextColumn(context, name) {
+    // Only index our own immutable column snapshots, on their first lookup.
+    // Qualified reads still consult the caller's live row/table as before.
+    // Undefined means absent; null retains ambiguity even for equal values.
+    if (!context.columnLookup) {
+        const lookup = new Map();
+        for (const column of context.columns) {
+            const key = column.columnName.toLowerCase();
+            lookup.set(key, lookup.has(key) ? null : column);
+        }
+        context.columnLookup = lookup;
+    }
+    return context.columnLookup.get(name.toLowerCase());
 }
 
 function itemLabel(item) {
@@ -1710,7 +1771,9 @@ function compareSQLiteAffinityValues(left, right, { leftAffinity = null, rightAf
     if (mode === 'numeric') {
         const a = sqliteNumericValue(left);
         const b = sqliteNumericValue(right);
-        if (a != null && b != null) return a - b;
+        // A failed conversion on one operand does not undo the successful
+        // conversion of the other; numeric values still sort before TEXT.
+        return compareSQLiteStorageValues(a ?? left, b ?? right);
     }
     return compareSQLiteStorageValues(left, right);
 }
@@ -2729,24 +2792,34 @@ function evaluatePredicate(expr, context, groupRows, windowScope) {
         }
         case 'IN':
         case 'NOT IN': {
-            if (leftNull) return null;
             if (expr.values && expr.values.type === 'subquery') {
                 const result = executeQueryTokens(expr.values.tables, expr.values.tokens, context);
                 if (result.errors.length > 0) throw new QueryError(result.errors[0].message);
                 if (result.columns.length !== 1) {
                     throw new QueryError(`IN subquery must return exactly one column, but returned ${result.columns.length}.`);
                 }
+                // Empty sets contain no match, even for a NULL left operand.
+                // Inspect result shape first so NULL cannot mask RHS errors.
+                if (result.rows.length === 0) return expr.op === 'NOT IN';
+                if (leftNull) return null;
                 const vals = result.rows.map((r) => r[0]);
-                const found = vals.some((value) => value != null && valuesEqual(value, left, comparisonOptions(expr.left, null, context)));
+                const found = vals.some((value) => value != null && valuesEqual(value, left, {
+                    ...comparisonOptions(expr.left, null, context),
+                    ...(context?.dialect === 'sqlite' && { rightAffinity: sqliteAffinity(sqliteProjectionTypes.get(result.columns)?.[0]) }),
+                }));
                 if (found) return expr.op === 'IN';
                 if (vals.some((value) => value == null)) return null;
                 return expr.op === 'NOT IN';
             }
+            if (leftNull) return null;
             let hasNull = false;
             for (const valueExpr of expr.values) {
                 const value = evaluateScalar(valueExpr, context, groupRows, windowScope);
                 if (value == null) hasNull = true;
-                if (value != null && valuesEqual(value, left, comparisonOptions(expr.left, valueExpr, context))) return expr.op === 'IN';
+                // SQLite list operands have no affinity, including column and
+                // CAST expressions; SELECT operands retain projected affinity.
+                const rightExpr = context?.dialect === 'sqlite' ? null : valueExpr;
+                if (value != null && valuesEqual(value, left, comparisonOptions(expr.left, rightExpr, context))) return expr.op === 'IN';
             }
             if (hasNull) return null;
             return expr.op === 'NOT IN';
@@ -2755,9 +2828,12 @@ function evaluatePredicate(expr, context, groupRows, windowScope) {
         case 'NOT BETWEEN': {
             const low = evaluateScalar(expr.low, context, groupRows, windowScope);
             const high = evaluateScalar(expr.high, context, groupRows, windowScope);
-            if (leftNull || low == null || high == null) return null;
-            const inRange = comparePredicateValues(left, low, '>=', comparisonOptions(expr.left, expr.low, context))
-                && comparePredicateValues(left, high, '<=', comparisonOptions(expr.left, expr.high, context));
+            // BETWEEN evaluates its left expression once, then combines two
+            // comparisons with three-valued AND: FALSE dominates UNKNOWN.
+            const lower = leftNull || low == null ? null : comparePredicateValues(left, low, '>=', comparisonOptions(expr.left, expr.low, context));
+            const upper = leftNull || high == null ? null : comparePredicateValues(left, high, '<=', comparisonOptions(expr.left, expr.high, context));
+            const inRange = lower === false || upper === false ? false : lower === null || upper === null ? null : true;
+            if (inRange === null) return null;
             return expr.op === 'BETWEEN' ? inRange : !inRange;
         }
         case 'LIKE':
@@ -2804,7 +2880,10 @@ function evaluateScalar(expr, context, groupRows = null, windowScope = null) {
             const right = evaluateScalar(expr.right, context, groupRows, windowScope);
             if (left == null || right == null) return null;
             if (expr.op === '||') return `${String(left)}${String(right)}`;
-            if (expr.op === '+') return numericOrConcat(left, right);
+            if (context?.dialect === 'sqlite') return evaluateSqliteArithmetic(expr, left, right, context);
+            if (expr.op === '+') {
+                return numericOrConcat(left, right);
+            }
             const ln = Number(left);
             const rn = Number(right);
             if (Number.isNaN(ln) || Number.isNaN(rn)) return null;
@@ -2812,15 +2891,10 @@ function evaluateScalar(expr, context, groupRows = null, windowScope = null) {
             if (expr.op === '*') return ln * rn;
             if (expr.op === '/') {
                 if (rn === 0) return null;
-                if (context?.dialect === 'sqlite' && isSQLiteIntegerOperand(expr.left, left, context) && isSQLiteIntegerOperand(expr.right, right, context)) return Math.trunc(ln / rn);
                 return ln / rn;
             }
             if (expr.op === '%') {
                 if (rn === 0) return null;
-                if (context?.dialect === 'sqlite') {
-                    const divisor = Math.trunc(rn);
-                    return divisor === 0 ? null : Math.trunc(ln) % divisor;
-                }
                 return ln % rn;
             }
             return null;
@@ -2845,6 +2919,14 @@ function evaluateScalar(expr, context, groupRows = null, windowScope = null) {
         case 'unary': {
             const value = evaluateScalar(expr.expr, context, groupRows, windowScope);
             if (value == null) return null;
+            if (context?.dialect === 'sqlite') {
+                // Unary + is a no-op on the value (while removing affinity).
+                if (expr.op === '+') {
+                    sqliteIntegerExpressionResults.set(expr, isSQLiteIntegerOperand(expr.expr, value, context));
+                    return value;
+                }
+                return rememberSqliteArithmeticResult(expr, -sqliteRealCast(value), isSQLiteIntegerOperand(expr.expr, value, context, true));
+            }
             const num = Number(value);
             if (Number.isNaN(num)) return null;
             return expr.op === '-' ? -num : num;
@@ -2879,17 +2961,81 @@ function scalarizeDialectValue(value, context) {
     return value;
 }
 
-function isSQLiteIntegerOperand(expr, value, context) {
-    if (!Number.isInteger(value)) return false;
-    if (expr?.type === 'literal' && Object.hasOwn(expr, 'numericLiteral')) {
-        return /^[+-]?\d+$/.test(expr.numericLiteral);
+function isSQLiteIntegerOperand(expr, value, context, convertingColumn = false) {
+    if (expr?.type === 'column' && !convertingColumn) {
+        // Direct division retains the existing column decision: materialized
+        // typeless REAL 5.0 and declared TEXT '5' can both appear as TEXT '5'.
+        // New arithmetic results below have their own conversion provenance.
+        const type = resolveColumnMetadata(context, expr)?.type || '';
+        return Number.isInteger(value) && /INT/i.test(type);
+    }
+    if (typeof value === 'string') {
+        const prefix = value.match(/^[\t\n\v\f\r ]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
+        // Nonnumeric text becomes INTEGER zero; a decimal point/exponent
+        // keeps REAL storage even when its value is an integer such as 5.0.
+        // Arithmetic converts the actual text, including a column's value;
+        // its declared affinity does not determine that conversion's kind.
+        return !prefix || (!/[.eE]/.test(prefix[0]) && Number(prefix[0]) >= -9223372036854775808 && Number(prefix[0]) < 9223372036854775808);
     }
     if (expr?.type === 'column') {
-        const type = resolveColumnMetadata(context, expr)?.type || '';
-        return /INT/i.test(type);
+        if (!Number.isInteger(value) || value < -9223372036854775808 || value >= 9223372036854775808) return false;
+        const type = String(resolveColumnMetadata(context, expr)?.type || '').toUpperCase();
+        // Numeric affinity stores integral values as INTEGER; REAL affinity
+        // retains REAL even for 5.0. INT takes precedence in declared types.
+        // Untyped/BLOB materialization cannot distinguish an integral REAL
+        // from INTEGER, so retain its existing conservative REAL decision.
+        return /INT/.test(type) || sqliteAffinity(type) === 'numeric' && !/REAL|FLOA|DOUB/.test(type);
+    }
+    if (!Number.isInteger(value)) return false;
+    if (sqliteIntegerExpressionResults.has(expr)) return sqliteIntegerExpressionResults.get(expr);
+    if (expr?.type === 'literal' && Object.hasOwn(expr, 'numericLiteral')) {
+        if (!/^[+-]?\d+$/.test(expr.numericLiteral)) return false;
+        const integer = BigInt(expr.numericLiteral);
+        return integer >= -9223372036854775808n && integer <= 9223372036854775807n;
     }
     if (expr?.type === 'cast' || expr?.type === 'tryCast') return /INT/i.test(expr.targetType || '');
     return true;
+}
+
+function evaluateSqliteArithmetic(expr, left, right, context) {
+    // Arithmetic uses lossy numeric-prefix conversion, unlike comparison
+    // affinity. Evaluate the source operands once, then operate on these values.
+    const a = sqliteRealCast(left);
+    const b = sqliteRealCast(right);
+    // Keep direct column division compatible with materialized values whose
+    // original kind was lost. Other operations create a fresh numeric value;
+    // classify that conversion before retaining its kind for parent division.
+    const convertingColumn = expr.op !== '/';
+    const integer = isSQLiteIntegerOperand(expr.left, left, context, convertingColumn)
+        && isSQLiteIntegerOperand(expr.right, right, context, convertingColumn);
+    let value;
+    if (expr.op === '+') value = a + b;
+    else if (expr.op === '-') value = a - b;
+    else if (expr.op === '*') value = a * b;
+    else if (expr.op === '/') value = b === 0 ? null : integer ? Math.trunc(a / b) : a / b;
+    else if (expr.op === '%') value = sqliteRemainder(a, b);
+    else return null;
+    return rememberSqliteArithmeticResult(expr, value, integer);
+}
+
+function rememberSqliteArithmeticResult(expr, value, integer) {
+    sqliteIntegerExpressionResults.set(expr, integer && Number.isInteger(value) && value >= -9223372036854775808 && value < 9223372036854775808);
+    // SQLite exposes indeterminate floating results as NULL and canonical zero.
+    return value == null || Number.isNaN(value) ? null : value === 0 ? 0 : value;
+}
+
+function sqliteRemainder(left, right) {
+    const a = Math.trunc(left);
+    const b = Math.trunc(right);
+    if (Number.isSafeInteger(a) && Number.isSafeInteger(b)) return b === 0 ? null : a % b;
+    // SQLite casts real remainder operands to saturated signed int64 values.
+    // Use exact integers only on this overflow path; normal grid arithmetic
+    // stays on the inexpensive number path.
+    const int64 = (value) => value >= 9223372036854775808 ? 9223372036854775807n
+        : value <= -9223372036854775808 ? -9223372036854775808n : BigInt(value);
+    if (Number.isNaN(a) || Number.isNaN(b)) return null;
+    const divisor = int64(b);
+    return divisor === 0n ? null : Number(int64(a) % divisor);
 }
 
 function evaluateCast(expr, context, groupRows, windowScope) {
@@ -2913,16 +3059,25 @@ function evaluateCast(expr, context, groupRows, windowScope) {
 }
 
 function sqliteIntegerCast(value) {
-    if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : 0;
-    if (typeof value === 'boolean') return Number(value);
-    const match = String(value).trim().match(/^[+-]?\d+/);
-    return match ? Number(match[0]) : 0;
+    const numeric = typeof value === 'number' ? value
+        : typeof value === 'boolean' ? Number(value)
+            : Number(String(value).match(/^[\t\n\v\f\r ]*[+-]?\d+/)?.[0] || 0);
+    // INTEGER casts saturate both REAL overflow and long digit prefixes to
+    // signed int64. Keep the existing public number representation; subsequent
+    // remainder evaluation already handles these rounded boundary values.
+    if (numeric >= 9223372036854775808) return Number(9223372036854775807n);
+    if (numeric <= -9223372036854775808) return -9223372036854775808;
+    if (Number.isNaN(numeric)) return 0;
+    const integer = Math.trunc(numeric);
+    return integer === 0 ? 0 : integer;
 }
 
 function sqliteRealCast(value) {
-    if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+    if (typeof value === 'number') return Number.isNaN(value) ? 0 : value;
     if (typeof value === 'boolean') return Number(value);
-    const match = String(value).trim().match(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
+    // Numeric-prefix conversion skips ASCII SQL whitespace, not Unicode
+    // spaces such as NBSP that String.trim would erase from a text value.
+    const match = String(value).match(/^[\t\n\v\f\r ]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
     return match ? Number(match[0]) : 0;
 }
 
@@ -2940,6 +3095,9 @@ function evaluateSubquery(expr, context) {
     }
     if (result.rows.length > 1) {
         throw new QueryError(`Scalar subquery returned ${result.rows.length} rows; expected at most one.`);
+    }
+    if (context?.dialect === 'sqlite') {
+        sqliteScalarProjectionTypes.set(expr, sqliteProjectionTypes.get(result.columns)?.[0] || null);
     }
     if (result.rows.length === 0) return null;
     return result.rows[0]?.[0] ?? null;
@@ -3628,6 +3786,7 @@ function comparisonOptions(leftExpr, rightExpr, context) {
 function expressionSqlType(expr, context) {
     if (!expr || typeof expr !== 'object') return null;
     if (expr.type === 'cast' || expr.type === 'tryCast') return expr.targetType || null;
+    if (expr.type === 'subquery' && context?.dialect === 'sqlite') return sqliteScalarProjectionTypes.get(expr) || null;
     if (expr.type !== 'column') return null;
     return resolveColumnMetadata(context, expr)?.type || null;
 }
@@ -3635,6 +3794,7 @@ function expressionSqlType(expr, context) {
 function expressionAffinity(expr, context) {
     if (!expr || typeof expr !== 'object') return null;
     if (expr.type === 'cast' || expr.type === 'tryCast') return sqliteAffinity(expr.targetType);
+    if (expr.type === 'subquery' && context?.dialect === 'sqlite') return sqliteAffinity(sqliteScalarProjectionTypes.get(expr));
     if (expr.type !== 'column') return null;
 
     const column = resolveColumnMetadata(context, expr);
@@ -3645,24 +3805,28 @@ function resolveColumnMetadata(context, expr) {
     if (!context || !expr?.name) return null;
     if (expr.qualifier) {
         const scope = context.scopes.get(expr.qualifier.toLowerCase());
-        return scope?.table?.columns?.find((column) => column.name.toLowerCase() === expr.name.toLowerCase()) || null;
+        if (scope) return scope.table?.columns?.find((column) => column.name.toLowerCase() === expr.name.toLowerCase()) || null;
+        return context.outer ? resolveColumnMetadata(context.outer, expr) : null;
     }
-    const matches = context.columns.filter((column) => column.columnName.toLowerCase() === expr.name.toLowerCase());
-    return matches.length === 1 ? matches[0] : null;
+    const column = lookupContextColumn(context, expr.name);
+    return column === undefined && context.outer ? resolveColumnMetadata(context.outer, expr) : column || null;
 }
 
 function sqliteAffinity(type) {
     const normalized = String(type || '').toUpperCase();
     if (!normalized) return null;
+    // SQLite tests INT before TEXT and gives other declared types NUMERIC
+    // affinity (including STRING/QUERY). Untyped/BLOB expressions stay untyped.
+    if (/INT/.test(normalized)) return 'numeric';
     if (/CHAR|CLOB|TEXT/.test(normalized)) return 'text';
-    if (/INT|REAL|FLOA|DOUB|NUMERIC|DECIMAL|BOOLEAN|DATE|TIME/.test(normalized)) return 'numeric';
-    return null;
+    if (/BLOB/.test(normalized)) return null;
+    return 'numeric';
 }
 
 function sqliteComparisonMode(leftAffinity, rightAffinity) {
-    // SQLite applies affinity only when one side is a column/cast and the
-    // other side has no affinity. If both sides are typed columns with
-    // incompatible affinities, their storage classes are compared instead.
+    // NUMERIC affinity takes priority over TEXT/BLOB/no affinity. Otherwise
+    // TEXT affinity applies only to an untyped operand; equal typed affinities
+    // retain their existing storage classes.
     if (leftAffinity === 'numeric' && (rightAffinity === 'text' || rightAffinity == null)) return 'numeric';
     if (rightAffinity === 'numeric' && (leftAffinity === 'text' || leftAffinity == null)) return 'numeric';
     if (leftAffinity === 'text' && rightAffinity == null) return 'text';
@@ -3674,7 +3838,7 @@ function sqliteNumericValue(value) {
     if (typeof value === 'number') return Number.isFinite(value) ? value : null;
     if (typeof value === 'boolean') return Number(value);
     if (typeof value !== 'string') return null;
-    const normalized = value.trim();
+    const normalized = value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, '');
     if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(normalized)) return null;
     const numeric = Number(normalized);
     return Number.isFinite(numeric) ? numeric : null;
@@ -3690,7 +3854,10 @@ function valuesEqual(left, right, { dialect = 'auto', leftAffinity = null, right
         if (mode === 'numeric') {
             const ln = sqliteNumericValue(normalizedLeft);
             const rn = sqliteNumericValue(normalizedRight);
-            return ln != null && rn != null && ln === rn;
+            // Applying affinity is lossless: unconvertible text keeps its
+            // storage class and can still equal the same text in a numeric
+            // column. It must not become a failed numeric comparison.
+            if (ln != null && rn != null) return ln === rn;
         }
         return typeof normalizedLeft === typeof normalizedRight && normalizedLeft === normalizedRight;
     }
@@ -3730,13 +3897,13 @@ function resolveColumn(context, expr) {
         return value;
     }
 
-    const matches = context.columns.filter((col) => col.columnName.toLowerCase() === expr.name.toLowerCase());
-    if (matches.length === 0) {
+    const column = lookupContextColumn(context, expr.name);
+    if (column === undefined) {
         if (context.outer) return resolveColumn(context.outer, expr);
         throw new QueryError(`Unknown column "${expr.name}".`);
     }
-    if (matches.length > 1) throw new QueryError(`Column "${expr.name}" is ambiguous. Qualify it with a table or alias.`);
-    return matches[0].value;
+    if (column === null) throw new QueryError(`Column "${expr.name}" is ambiguous. Qualify it with a table or alias.`);
+    return column.value;
 }
 
 function expressionHasAggregate(expr) {

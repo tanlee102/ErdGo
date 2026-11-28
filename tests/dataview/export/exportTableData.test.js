@@ -1,6 +1,6 @@
 /** Verifies the normal Data View CSV export contract. */
 import { describe, expect, it } from 'vitest';
-import { buildTableCsv, buildTableCsvDownload, escapeCsvCell, sanitizeCsvFileName } from '@/features/data-view/lib/exportTableData.js';
+import { buildTableCsv, buildTableCsvDownload, buildQueryCsvDownload, escapeCsvCell, sanitizeCsvFileName } from '@/features/data-view/lib/exportTableData.js';
 
 const table = {
     name: 'public.users',
@@ -13,6 +13,15 @@ const table = {
 };
 
 describe('Data View CSV export', () => {
+    it('exports query columns by position, retaining duplicate aliases and inert spreadsheet formulas', () => {
+        const result = buildQueryCsvDownload({ columns: [{ label: 'same' }, { label: 'same' }, { label: 'note' }], rows: [[1, 2, '=formula'], [3, 4, 'a,b']] }, new Date('2026-10-24T12:00:00Z'));
+        expect(result.csv).toBe('\uFEFFsame,same,note\r\n1,2,\'=formula\r\n3,4,"a,b"\r\n');
+        expect(result.fileName).toBe('query-results-2026-10-24-12-00-00.csv');
+    });
+    it('retains query JSON objects, arrays, booleans and NULL in CSV exports', () => {
+        const result = buildQueryCsvDownload({ columns: [{ label: 'data' }, { label: 'list' }, { label: 'active' }, { label: 'empty' }], rows: [[{ name: 'Ada' }, [1, 2], false, null]] });
+        expect(result.csv).toContain('"{""name"":""Ada""}","[1,2]",FALSE,\r\n');
+    });
     it('exports table headers and rows in the visible column order', () => {
         expect(buildTableCsv(table)).toBe('id,name,note,active\r\n1,Ada,"hello, world",TRUE\r\n2,"Grace ""Amazing"" Hopper","line one\nline two",FALSE\r\n3,,,\r\n');
     });

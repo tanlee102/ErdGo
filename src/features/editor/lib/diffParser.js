@@ -388,7 +388,9 @@ function findMatch(search, haystack, threshold = 0.75, options = {}) {
     // Strategy 1: Exact match
     let idx = haystack.indexOf(search);
     if (idx !== -1) {
-        if (requireUnique && haystack.indexOf(search, idx + 1) !== -1) {
+        // There is exactly one insertion point in an empty document. JS clamps
+        // indexOf('', 1) back to zero there; it is not a second occurrence.
+        if (requireUnique && !(search === '' && haystack === '') && haystack.indexOf(search, idx + 1) !== -1) {
             return {
                 found: false,
                 index: -1,

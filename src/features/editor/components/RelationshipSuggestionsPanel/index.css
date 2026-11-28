@@ -1,6 +1,6 @@
 /* Anchored schema-quality and inferred-relationship review panel. */
 .relationship-suggestions-panel {
-    --relationship-panel-surface: var(--button-bg);
+    --relationship-panel-surface: var(--panel-bg);
     position: fixed;
     top: 16px;
     right: var(--relationship-suggestions-right, 68px);

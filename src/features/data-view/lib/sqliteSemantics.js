@@ -16,7 +16,9 @@ export function sqliteNumericValue(value) {
     if (typeof value === 'number') return Number.isFinite(value) ? value : null;
     if (typeof value === 'boolean') return Number(value);
     if (typeof value !== 'string') return null;
-    const normalized = value.trim();
+    // SQLite's numeric affinity skips ASCII whitespace only. NBSP and other
+    // Unicode spaces are significant text, including during STRICT checks.
+    const normalized = value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, '');
     if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(normalized)) return null;
     const numeric = Number(normalized);
     return Number.isFinite(numeric) ? numeric : null;

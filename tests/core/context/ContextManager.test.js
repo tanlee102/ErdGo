@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import ContextManager from '@/lib/ContextManager.js';
 
 /**
@@ -17,6 +17,37 @@ import ContextManager from '@/lib/ContextManager.js';
 function make() {
     return new ContextManager();
 }
+
+describe('ContextManager — final gesture snapshots', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('publishes the final position synchronously and skips its obsolete queued frame', () => {
+        const frames = [], notify = vi.fn();
+        vi.stubGlobal('requestAnimationFrame', callback => { frames.push(callback); return frames.length; });
+        const manager = new ContextManager({}, notify);
+        manager.setTablePosition('orders', 10, 20);
+        manager.setTablePosition('orders', 30, 40);
+        expect(frames).toHaveLength(1); expect(notify).not.toHaveBeenCalled();
+        expect(manager.flushPendingChanges()).toBe(true);
+        expect(notify).toHaveBeenCalledOnce();
+        expect(notify.mock.calls[0][0].tablePositions.orders).toEqual({ x: 30, y: 40 });
+        expect(manager.flushPendingChanges()).toBe(false);
+        frames[0](); expect(notify).toHaveBeenCalledOnce();
+    });
+
+    it('an old flushed frame cannot consume a newer pending gesture or mutate its snapshot', () => {
+        const frames = [], notify = vi.fn();
+        vi.stubGlobal('requestAnimationFrame', callback => { frames.push(callback); return frames.length; });
+        const manager = new ContextManager({}, notify);
+        manager.setTablePosition('orders', 10, 20); manager.flushPendingChanges();
+        const saved = notify.mock.calls[0][0];
+        manager.setTablePosition('orders', 100, 200);
+        frames[0](); expect(notify).toHaveBeenCalledOnce();
+        frames[1](); expect(notify).toHaveBeenCalledTimes(2);
+        expect(notify.mock.calls[1][0].tablePositions.orders).toEqual({ x: 100, y: 200 });
+        expect(saved.tablePositions.orders).toEqual({ x: 10, y: 20 });
+    });
+});
 
 describe('ContextManager — zoom validation', () => {
     it('setZoom rejects 0 and negative values', () => {

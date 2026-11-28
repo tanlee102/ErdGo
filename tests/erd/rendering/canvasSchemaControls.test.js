@@ -11,7 +11,7 @@ function setup(onEdit = vi.fn(() => ({ ok: true })), extra = {}) {
     const key = { name: 'p', x: 450, y: 100, width: 160, height: 58, columns: [{ name: 'id', type: 'INTEGER', pk: true, constraints: [] }] };
     let selected = table;
     controls = createCanvasSchemaControls({ canvas, getSelectedTable: () => selected, getTables: () => [table, key], getColumns: (t) => t.columns, getCamera: () => ({ zoom: 1, offsetX: 0, offsetY: 0 }), hitField: (x) => x < 250 ? { table: 'c', column: 'id', rowIndex: 0 } : { table: 'p', column: 'id', rowIndex: 0 }, onEdit, dialect: 'sqlite', ...extra }); controls.update();
-    return { canvas, root: host.querySelector('[data-erd-schema-controls]'), onEdit, deselect: () => { selected = null; controls.update(); } };
+    return { canvas, host, table, root: host.querySelector('[data-erd-schema-controls]'), onEdit, deselect: () => { selected = null; controls.update(); } };
 }
 function pointer(element, type, x = 0, y = 0) { const event = new Event(type, { bubbles: true, cancelable: true }); Object.assign(event, { pointerId: 1, clientX: x, clientY: y, button: 0 }); element.dispatchEvent(event); }
 describe('direct canvas controls', () => {
@@ -62,6 +62,17 @@ describe('direct canvas controls', () => {
         // Choices can yield while validating even a small schema on a busy host.
         await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(['p.id · INTEGER']));
     });
+    it('takes typed keys from the owning diagram, validates them and commits the chosen endpoint', async () => {
+        const getRelationshipTargets = vi.fn(() => [{ table: 'indexed', column: 'code', type: 'UUID' }]);
+        const { root, onEdit } = setup(undefined, { getRelationshipTargets });
+        fireEvent.click(root.querySelector('.erd-schema-keyboard-connect'));
+        const select = root.querySelector('select');
+        await waitFor(() => expect(select.options[0].textContent).toBe('indexed.code · UUID'));
+        expect(getRelationshipTargets).toHaveBeenCalledWith('c', 'id');
+        fireEvent.submit(root.querySelector('form'));
+        expect(onEdit).toHaveBeenLastCalledWith({ kind: 'add-relationship', from: { table: 'c', column: 'id' }, to: { table: 'indexed', column: 'code' } }, undefined);
+    });
+
     it('Escape cancels a pointer drag after preview without any commit', () => {
         const { canvas, onEdit } = setup(); pointer(canvas, 'pointerdown', 230, 100); pointer(window, 'pointermove', 450, 115);
         expect(document.querySelector('[data-erd-create-status]').dataset.valid).toBe('true');
@@ -90,6 +101,74 @@ describe('direct canvas controls', () => {
         const { root } = setup(); pointer(window, 'pointermove', 150, 100);
         expect(root.querySelector('[data-row="0"]').dataset.hover).toBe('true'); expect(root.querySelector('[data-row="1"]').dataset.hover).toBe('false');
         pointer(window, 'pointermove', 450, 300); expect(root.querySelector('[data-row="0"]').dataset.hover).toBe('false');
+    });
+    it('keeps the existing always-visible Add mode unless hover-only tools are requested', () => {
+        const { root } = setup();
+        expect(root.dataset.addColumnHoverOnly).toBe('false');
+        expect(root.querySelector('[data-add-column]').hidden).toBe(false);
+    });
+    it('reveals Add only over the last displayed row in hover-only mode', () => {
+        const { root } = setup(undefined, { headerActionsAlwaysVisible: false });
+        const add = root.querySelector('[data-add-column]');
+        expect(root.dataset.addColumnHoverOnly).toBe('true');
+        expect(add.dataset.hover).toBe('false');
+        pointer(window, 'pointermove', 150, 65); expect(add.dataset.hover).toBe('false');
+        pointer(window, 'pointermove', 150, 100); expect(add.dataset.hover).toBe('false');
+        pointer(window, 'pointermove', 150, 128); expect(add.dataset.hover).toBe('true');
+        pointer(window, 'pointermove', 300, 128); expect(add.dataset.hover).toBe('false');
+    });
+    it('bridges the small gap into Add without making its hidden hit box reveal itself', () => {
+        const { root } = setup(undefined, { headerActionsAlwaysVisible: false });
+        const add = root.querySelector('[data-add-column]');
+        pointer(window, 'pointermove', 220, 157); expect(add.dataset.hover).toBe('false');
+        pointer(window, 'pointermove', 180, 128); expect(add.dataset.hover).toBe('true');
+        pointer(window, 'pointermove', 220, 144); expect(add.dataset.hover).toBe('true');
+        // A diagonal path from the row center crosses below the table before
+        // reaching the button's horizontal24px footprint.
+        pointer(window, 'pointermove', 190, 149); expect(add.dataset.hover).toBe('true');
+        pointer(add, 'pointermove', 220, 157); expect(add.dataset.hover).toBe('true');
+        pointer(window, 'pointermove', 300, 157); expect(add.dataset.hover).toBe('false');
+    });
+    it('uses the last visible compact row and follows the current camera', () => {
+        let camera = { zoom: .5, offsetX: 10, offsetY: 15 };
+        const { root, table } = setup(undefined, { headerActionsAlwaysVisible: false, getColumns: t => t.columns.slice(0, 1), getCamera: () => camera });
+        table.height = 58; controls.update();
+        const add = root.querySelector('[data-add-column]');
+        pointer(window, 'pointermove', 85, 72); expect(add.dataset.hover).toBe('true');
+        pointer(window, 'pointermove', 85, 85); expect(add.dataset.hover).toBe('true');
+        pointer(window, 'pointermove', 85, 110); expect(add.dataset.hover).toBe('false');
+        camera = { zoom: 1, offsetX: 100, offsetY: 100 }; controls.update();
+        expect(add.dataset.hover).toBe('false');
+        pointer(window, 'pointermove', 250, 215); expect(add.dataset.hover).toBe('true');
+    });
+    it('revokes a cached Add target when the camera moves the button away from the pointer', () => {
+        let camera = { zoom: 1, offsetX: 0, offsetY: 0 };
+        const { root } = setup(undefined, { headerActionsAlwaysVisible: false, getCamera: () => camera });
+        const add = root.querySelector('[data-add-column]');
+        pointer(window, 'pointermove', 150, 128);
+        pointer(add, 'pointermove', 220, 157);
+        expect(add.dataset.hover).toBe('true');
+        camera = { zoom: 1, offsetX: 100, offsetY: 100 }; controls.update();
+        expect(add.dataset.hover).toBe('false');
+    });
+    it('uses the only visible header for an empty table and clears pointer state on leave or blur', () => {
+        const { root, host, table } = setup(undefined, { headerActionsAlwaysVisible: false, getColumns: () => [] });
+        table.height = 30; controls.update();
+        const add = root.querySelector('[data-add-column]');
+        pointer(window, 'pointermove', 150, 100); expect(add.dataset.hover).toBe('true');
+        fireEvent.pointerLeave(host); expect(add.dataset.hover).toBe('false');
+        pointer(window, 'pointermove', 150, 100); expect(add.dataset.hover).toBe('true');
+        fireEvent.blur(window); expect(add.dataset.hover).toBe('false');
+        add.focus(); controls.update();
+        expect(document.activeElement).toBe(add); expect(add.hidden).toBe(false); expect(add.tabIndex).toBe(0);
+    });
+    it('keeps the last-row touch affordance after contact ends until another outside action', () => {
+        const { root, host } = setup(undefined, { headerActionsAlwaysVisible: false });
+        const add = root.querySelector('[data-add-column]');
+        pointer(window, 'pointermove', 150, 128); expect(add.dataset.hover).toBe('true');
+        const leave = new Event('pointerleave'); Object.assign(leave, { pointerType: 'touch' }); host.dispatchEvent(leave);
+        expect(add.dataset.hover).toBe('true');
+        pointer(document.body, 'pointerdown', 10, 10); expect(add.dataset.hover).toBe('false');
     });
     it('places × opposite the column connectors and keeps hover in either action rail', () => {
         const { root } = setup(undefined, { getConnectorSideCounts: () => ({ columns: new Map([['id', { left: 2, right: 0 }]]), table: { left: 2, right: 0 } }) });

@@ -22,6 +22,23 @@ function tab(id, title, sql) {
 }
 
 describe('SQL tabs utilities', () => {
+    it('recomputes ranges after in-place edits, inactive toggles and empty tabs between files', () => {
+        const first = tab('a', 'First', 'a\nb');
+        const last = tab('b', 'Last', 'c\r\nd');
+        const tabs = [first, tab('empty', 'Empty', ''), last];
+        expect(buildCombinedSql(tabs).ranges[2]).toMatchObject({ start: 5, startLine: 4 });
+        first.sql = 'a\rb\r';
+        expect(buildCombinedSql(tabs)).toMatchObject({
+            sql: 'a\rb\r\n\nc\r\nd',
+            ranges: [{ lineCount: 3 }, { lineCount: 0 }, { start: 6, startLine: 4, endLine: 5 }],
+        });
+        first.isInactive = true;
+        expect(buildCombinedSql(tabs).ranges[2]).toMatchObject({ start: 0, startLine: 1 });
+        first.sql = 'a\nb\nc';
+        first.isInactive = false;
+        expect(mapDiagnosticsToSqlTabs([{ line: 5 }], tabs)[0]).toMatchObject({ tabId: 'b', line: 1 });
+    });
+
     it('counts a trailing CR and separator LF as one newline for diagnostic ownership', () => {
         const tabs = [tab('a', 'First', 'CREATE TABLE p(id INTEGER);\r'), tab('b', 'Last', '-- header\rCREATE TABLE c(id INTEGER);')];
         const combined = buildCombinedSql(tabs);

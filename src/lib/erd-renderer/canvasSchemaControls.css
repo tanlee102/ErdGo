@@ -18,6 +18,9 @@ canvas.erd-schema-edge-hover, canvas.erd-schema-edge-dragging { cursor: crosshai
 .erd-schema-controls button:focus-visible { outline: 1px solid var(--focus-outline); outline-offset: 0; }
 .erd-schema-controls input:focus-visible, .erd-schema-controls select:focus-visible { outline: none; border-color: var(--focus-outline); box-shadow: none; }
 .erd-schema-add { position: absolute; display: grid; place-items: center; box-sizing: border-box; width: 24px; height: 24px; padding: 4px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); border-radius: 5px; cursor: pointer; }
+/* Hover-only mode keeps Add in the tab order, revealing it for keyboard focus. */
+.erd-schema-controls[data-add-column-hover-only='true'] .erd-schema-add { opacity: 0; pointer-events: none; transition: opacity .12s; }
+.erd-schema-controls[data-add-column-hover-only='true'] .erd-schema-add[data-hover='true'], .erd-schema-controls[data-add-column-hover-only='true'] .erd-schema-add:focus { opacity: 1; pointer-events: auto; }
 .erd-schema-add:hover { border-color: var(--theme-color); color: var(--theme-color); }
 .erd-schema-add svg { width: 14px; height: 14px; pointer-events: none; }
 .erd-schema-inline-form { position: absolute; box-sizing: border-box; padding: 9px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: 8px; background: var(--dialog-bg, var(--background)); box-shadow: 0 6px 18px #0002; font-family: inherit; font-size: 12px; line-height: 1.4; color: var(--foreground); }

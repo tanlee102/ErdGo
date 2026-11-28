@@ -37,6 +37,7 @@ export function useErdData(index, newDocumentKey = null) {
     // placeholder or flashes an empty editor on a browser reload.
     const [isLoading, setIsLoading] = useState(index !== 'new');
     const [isOwner, setIsOwner] = useState(true);
+    const [workspaceDocumentKey, setWorkspaceDocumentKey] = useState(() => JSON.stringify([index, newDocumentKey]));
     const [loadVersion, setLoadVersion] = useState(0);
     const [loadAttempt, setLoadAttempt] = useState(0);
     const retryLoad = useCallback(() => setLoadAttempt(value => value + 1), []);
@@ -64,8 +65,10 @@ export function useErdData(index, newDocumentKey = null) {
     const loadSeqRef = useRef(0);
     const prevNewDocumentKeyRef = useRef(null);
 
-    // Reset AI-related UI/state whenever route file changes
-    useEffect(() => {
+    const createdIdRef = useRef(null);
+    const adoptCreatedFile = useCallback(id => { createdIdRef.current = id; }, []);
+
+    const resetAiState = useCallback(() => {
         setShowAiSuggestions(false);
         setCurrentlyProcessingAi(false);
         setAcceptedBlocks(new Set());
@@ -76,7 +79,7 @@ export function useErdData(index, newDocumentKey = null) {
         setAiWorkingSql(null);
         setOriginalSqlInput('');
         setLineMapping(null);
-    }, [index, newDocumentKey]);
+    }, []);
 
     // Parse the committed SQL normally, or the non-persisted AI candidate
     // while a review is pending. The candidate never writes through to SQL.
@@ -174,11 +177,19 @@ export function useErdData(index, newDocumentKey = null) {
         // Invalidate older route work before handling the next document.
         const loadId = ++loadSeqRef.current;
 
+        const createdId = createdIdRef.current;
+        createdIdRef.current = null;
+        // The first save gives this workspace a URL. Keep its live tabs and
+        // renderer lifetime when the route changes to that newly saved ID.
+        if (indexChanged && index === createdId) return undefined;
+
         const loadErdData = () => {
             if (index === 'new') {
                 // Reset state when navigating TO /e/new (including first mount).
                 // Skip duplicate resets so in-progress work survives rerenders.
                 if (indexChanged || newEntryChanged) {
+                    resetAiState();
+                    setWorkspaceDocumentKey(JSON.stringify([index, newDocumentKey]));
                     setIsNewFile(true);
                     setIsOwner(true);
                     setSqlInput('');
@@ -194,6 +205,8 @@ export function useErdData(index, newDocumentKey = null) {
                 return;
             }
 
+            resetAiState();
+            setWorkspaceDocumentKey(JSON.stringify([index, newDocumentKey]));
             try {
                 isLoadingRef.current = true;
                 setIsLoading(true);
@@ -251,7 +264,7 @@ export function useErdData(index, newDocumentKey = null) {
 
         loadErdData();
         return () => { loadSeqRef.current += 1; };
-    }, [index, newDocumentKey, loadAttempt, setSqlInput, updateSchema]);
+    }, [index, newDocumentKey, loadAttempt, setSqlInput, updateSchema, resetAiState]);
 
     return {
         sqlInput,
@@ -274,6 +287,8 @@ export function useErdData(index, newDocumentKey = null) {
         setOriginalData,
         isLoading,
         retryLoad,
+        workspaceDocumentKey,
+        adoptCreatedFile,
         loadVersion,
         schemaVersion,
         isOwner,

@@ -11,13 +11,17 @@ import { useErdData } from '@/features/editor/hooks/useErdData';
 import { useErdRendering } from '@/features/editor/hooks/useErdRendering';
 import { useChangeTracking } from '@/features/editor/hooks/useChangeTracking';
 import { useSaveLogic } from '@/features/editor/hooks/useSaveLogic';
+import useSqlWorkspaceSave from '@/features/editor/hooks/useSqlWorkspaceSave';
 import { useAiTabDiff } from '@/features/editor/hooks/useAiTabDiff';
 import { useSqlTabs } from '@/features/editor/hooks/useSqlTabs';
+import useSqlWorkspaceView from '@/features/editor/hooks/useSqlWorkspaceView';
+import useSqlDataSelection from '@/features/editor/hooks/useSqlDataSelection';
+import useSqlDataExecution from '@/features/editor/hooks/useSqlDataExecution';
+import useSqlExplorer from '@/features/editor/hooks/useSqlExplorer';
 import { useUnsavedChangesWarning } from '@/features/files/hooks/useUnsavedChangesWarning';
 import { sampleDataSQL, sampleSchemaSQL } from '@/features/editor/lib/sampleSQL';
 import { createSqlTab } from '@/features/editor/lib/sqlTabs';
 import { getAiWorkingWorkspace } from '@/features/editor/lib/aiWorkingWorkspace';
-import { createSqlExecutor } from '@/features/data-view/lib/sqlExecutor';
 import TableViewer from '@/features/data-view/components/TableViewer';
 import QueryViewer from '@/features/query-view/components/QueryViewer';
 import { applyPersistedQueryToContext, getPersistedQueryFromContext, shouldPersistQueryValue } from '@/features/query-view/lib/persistedQuery';
@@ -35,16 +39,6 @@ function buildFirstTableSampleQuery(tables) {
     const identifier = quoteQueryIdentifier(tableName);
     if (!identifier) return '';
     return `SELECT *\nFROM ${identifier}\nLIMIT 100;`;
-}
-
-function buildQuerySchemaKey(sql) {
-    const value = String(sql || '');
-    let hash = 2166136261;
-    for (let i = 0; i < value.length; i++) {
-        hash ^= value.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-    }
-    return `${value.length}:${hash >>> 0}`;
 }
 
 const EMPTY_QUERY_EXECUTION_STATE = { query: '', result: null, elapsedMs: 0, schemaKey: null };
@@ -69,9 +63,6 @@ export default function EditorPage() {
     const [showCreateDialog, setShowCreateDialog] = useState(false);
     const starterEntryRef = useRef(null);
     const [sqlImportRequestVersion, setSqlImportRequestVersion] = useState(0);
-
-    // View mode: 'erd', 'data', or 'query'
-    const [viewMode, setViewMode] = useState('erd');
     const [querySentence, setQuerySentence] = useState('');
     const [queryExecutionState, setQueryExecutionState] = useState(EMPTY_QUERY_EXECUTION_STATE);
     const generatedQueryRef = useRef('');
@@ -81,16 +72,15 @@ export default function EditorPage() {
     const aiReviewViewStateCaptureRef = useRef(null);
     const wasAiWorkingPreviewRef = useRef(false);
 
-    const handleViewModeChange = useCallback((mode) => {
-        setViewMode(mode);
-    }, []);
-
     const erdData = useErdData(index, newDocumentKey);
+    // Creating the first local save adopts its ID without replacing the live
+    // workspace, so edits/drafts and editor state keep their logical lifetime.
+    const workspaceDocumentKey = erdData.workspaceDocumentKey ?? (newDocumentKey ?? index);
+    const workspaceKey = JSON.stringify([workspaceDocumentKey, erdData.loadVersion]);
     useEffect(() => {
         document.title = `${erdData.fileName || 'Untitled'} — ERD Go`;
     }, [erdData.fileName]);
 
-    // Show dialog when index is 'new' and not shown before
     useEffect(() => {
         if (index === 'new' && starterEntryRef.current !== newDocumentKey) {
             setShowCreateDialog(true);
@@ -110,8 +100,20 @@ export default function EditorPage() {
         contextLoadVersion: erdData.loadVersion,
         schemaVersion: erdData.schemaVersion,
     });
-    const { setErdContextVersion, setFlag, jumpToTableCallbackRef } = erdRendering;
+    const { setErdContextVersion, setFlag, jumpToTableCallbackRef, flushContext } = erdRendering;
+    const onWorkspaceViewChange = useCallback(() => setErdContextVersion(version => version + 1), [setErdContextVersion]);
+    const [viewMode, setViewMode] = useSqlWorkspaceView({
+        documentKey: workspaceDocumentKey, loadVersion: erdData.loadVersion,
+        isLoading: erdData.isLoading, savedContext: index === 'new' ? null : erdData.originalData?.context,
+        contextRef: erdData.erdContextRef, onContextChange: onWorkspaceViewChange,
+    });
     const { showAiSuggestions, setLineMapping, aiWorkingSql, setAiWorkingSql, erdContextRef } = erdData;
+    const [selectedDataTable, selectDataTable] = useSqlDataSelection({
+        documentKey: workspaceDocumentKey, loadVersion: erdData.loadVersion,
+        isLoading: erdData.isLoading, savedContext: index === 'new' ? null : erdData.originalData?.context,
+        contextRef: erdContextRef, onContextChange: onWorkspaceViewChange,
+    });
+    const dataGridAccessKey = JSON.stringify([workspaceKey, erdData.currentlyProcessingAi || erdData.showAiSuggestions]);
 
     const handleSqlTabsContextChange = useCallback((reason) => {
         setErdContextVersion((version) => version + 1);
@@ -129,13 +131,21 @@ export default function EditorPage() {
         erdContextRef: erdData.erdContextRef,
         onContextChange: handleSqlTabsContextChange,
         isLoading: erdData.isLoading,
+        dataGridAccessKey,
     });
-    const { jumpToTable: jumpToSqlTabTable, replaceWithSingleTab, applyTabs, syncContext: syncSqlTabsContext } = sqlTabs;
+    const { jumpToTable: jumpToSqlTabTable, getTableOwner: getSqlTableOwner, replaceWithSingleTab, applyTabs, syncContext: syncSqlTabsContext } = sqlTabs;
+    const sqlExplorer = useSqlExplorer({
+        documentKey: workspaceDocumentKey, loadVersion: erdData.loadVersion,
+        isLoading: erdData.isLoading, savedContext: index === 'new' ? null : erdData.originalData?.context,
+        contextRef: erdData.erdContextRef, sqlTabs, onContextChange: handleSqlTabsContextChange,
+        disabled: erdData.currentlyProcessingAi || erdData.showAiSuggestions,
+    });
+    const syncSqlExplorerContext = sqlExplorer.syncContext;
 
     useEffect(() => {
         if (typeof registerSqlTabOperations !== 'function') return undefined;
         // Expose tab-aware operations to older cross-cutting features that only
-        // know about the root SQL context: Add Table, ERD delete, and ERD owner
+        // know about the root SQL context: Add Table, direct canvas edits, ERD reconnect/delete, and ERD owner
         // labels all come through this narrow bridge.
         const unregister = registerSqlTabOperations({
             appendSqlToActiveTab: sqlTabs.appendSqlToActiveTab,
@@ -171,25 +181,23 @@ export default function EditorPage() {
     // This is the KEY to ensuring splitter size re-applies on every file switch
     const [fileLoadVersion, setFileLoadVersion] = useState(0);
 
-    // Track which index we've processed to avoid duplicate processing
-    const processedDataRef = useRef({ index: null, originalDataId: null });
+    // Apply saved splitter size once per logical document load.
+    const processedDataRef = useRef(null);
 
     useEffect(() => {
         if (erdData.isLoading || !erdData.originalData) return;
 
-        const dataId = erdData.originalData.context ? JSON.stringify(erdData.originalData.context) : erdData.originalData.sql?.slice(0, 100) || '';
-
-        if (processedDataRef.current.index === index && processedDataRef.current.originalDataId === dataId) {
-            return;
-        }
-        processedDataRef.current = { index, originalDataId: dataId };
+        // A saved baseline refresh is not a document load. In-flight saves may
+        // have older panel sizes than the live workspace they are preserving.
+        if (processedDataRef.current === workspaceKey) return;
+        processedDataRef.current = workspaceKey;
 
         const savedSize = erdData.originalData.context?.splitterSize;
         const targetSize = typeof savedSize === 'number' && savedSize >= 0 && savedSize <= 100 ? savedSize : 35;
 
         setSplitterSizeFromContext(targetSize);
         setFileLoadVersion((v) => v + 1);
-    }, [erdData.isLoading, erdData.originalData, index]);
+    }, [erdData.isLoading, erdData.originalData, workspaceKey]);
 
     // Callback to update erdContextRef when splitter size changes
     // Also trigger erdContextVersion to notify change tracking
@@ -213,6 +221,37 @@ export default function EditorPage() {
         onSizeChange: handleSplitterSizeChange,
         forceUpdateVersion: fileLoadVersion, // Force re-apply when new file loads
     });
+    const restoredMobileViewRef = useRef(null);
+    const { setShowEditor, panelSize: sqlPanelSize, toggleCollapse: toggleSourcePanel } = splitter;
+    useEffect(() => {
+        if (erdData.isLoading) return;
+        const lifetime = workspaceKey;
+        if (restoredMobileViewRef.current === lifetime) return;
+        restoredMobileViewRef.current = lifetime;
+        const savedView = erdData.originalData?.context?.workspaceView;
+        if (window.innerWidth <= 768 && index !== 'new' && (savedView === 'data' || savedView === 'query')) setShowEditor(false);
+    }, [index, workspaceKey, erdData.isLoading, erdData.originalData?.context, setShowEditor]);
+
+    const sqlDefinitionDisabledReason = erdData.isLoading ? 'Wait for the SQL file to finish loading.'
+        : erdData.currentlyProcessingAi || erdData.showAiSuggestions ? 'Finish the AI review before opening the SQL definition.'
+            : !erdData.isEditorReady ? 'The SQL editor is still loading.' : '';
+    // Local Data interactions reuse resolved provenance. A tab/source/title
+    // revision refreshes it even when materialized rows are unchanged.
+    const getDataSqlDefinition = useMemo(() => {
+        const tabIds = new Set(sqlTabs.tabs.map(tab => tab.id));
+        return tableName => {
+            const owner = getSqlTableOwner(tableName);
+            return owner && tabIds.has(owner.tabId) ? owner : null;
+        };
+    }, [sqlTabs.tabs, getSqlTableOwner]);
+    const handleGoToDataSqlDefinition = useCallback(tableName => {
+        if (sqlDefinitionDisabledReason || !getSqlTableOwner(tableName)) return;
+        // Reveal the source surface before reusing the same tab-local jump as
+        // the ERD canvas. Data stays selected and its drafts remain mounted.
+        if (window.innerWidth <= 768) setShowEditor(true);
+        else if (sqlPanelSize === 0) toggleSourcePanel();
+        jumpToSqlTabTable(tableName);
+    }, [sqlDefinitionDisabledReason, getSqlTableOwner, setShowEditor, sqlPanelSize, toggleSourcePanel, jumpToSqlTabTable]);
 
     // Canvas resize
 
@@ -256,7 +295,9 @@ export default function EditorPage() {
             }),
         [aiDiff.previewSql, aiDiff.previewTabs, aiDiff.reviewMode, erdData.aiReviewSource, erdData.currentlyProcessingAi, erdData.showAiSuggestions, sqlTabs.activeTabId, sqlTabs.tabs],
     );
-    const querySchemaKey = useMemo(() => buildQuerySchemaKey(aiWorkingWorkspace.sql), [aiWorkingWorkspace.sql]);
+    // Execution identity must be collision-free and document-scoped. A short
+    // source hash could leave old rows marked Ready after a real SQL edit.
+    const querySchemaKey = useMemo(() => JSON.stringify([workspaceKey, aiWorkingWorkspace.sql]), [workspaceKey, aiWorkingWorkspace.sql]);
 
     // Publish the non-persisted AI candidate to useErdData so parse, ERD, data,
     // and query views reflect what the user currently sees in green.
@@ -313,7 +354,7 @@ export default function EditorPage() {
     useEffect(() => {
         if (erdData.isLoading) return;
 
-        const loadKey = `${index}:${erdData.originalData?.uuid || ''}`;
+        const loadKey = workspaceKey;
         if (loadedQueryKeyRef.current === loadKey) return;
         loadedQueryKeyRef.current = loadKey;
 
@@ -323,7 +364,7 @@ export default function EditorPage() {
         generatedQueryRef.current = '';
         setQuerySentence(savedQuery);
         setQueryExecutionState({ ...EMPTY_QUERY_EXECUTION_STATE, schemaKey: querySchemaKey });
-    }, [index, erdData.isLoading, erdData.originalData?.uuid, erdData.originalData?.context, querySchemaKey]);
+    }, [workspaceKey, erdData.isLoading, erdData.originalData?.context, querySchemaKey]);
 
     useEffect(() => {
         if (suppressNextQueryContextSyncRef.current) {
@@ -342,7 +383,7 @@ export default function EditorPage() {
         setQuerySentence(nextQuery);
     }, []);
 
-    useUnsavedChangesWarning(erdData.hasUnsavedChanges, true);
+    const canSave = erdData.isNewFile || erdData.isOwner;
 
     // Save logic
     const { saveOrUpdate, isSaving } = useSaveLogic({
@@ -357,28 +398,21 @@ export default function EditorPage() {
         setHasUnsavedChanges: erdData.setHasUnsavedChanges,
         erdContextRef: erdData.erdContextRef,
         setErdContextVersion: erdRendering.setErdContextVersion,
+        onCreatedFile: erdData.adoptCreatedFile,
     });
 
-    const handleSaveOrUpdate = useCallback(async () => {
-        let sqlOverride;
-        syncQuerySentenceToContext(querySentence);
-
-        if (erdData.showAiSuggestions && aiDiff?.acceptAllRemainAndFinalize) {
-            // Saving while a review is open means "save what I am looking at".
-            // Finalize remaining blocks first and pass that combined SQL to the
-            // save layer so async React updates cannot save stale text.
-            sqlOverride = aiDiff.acceptAllRemainAndFinalize();
-        }
-
-        syncSqlTabsContext();
-
-        if (typeof sqlOverride === 'string') {
-            await saveOrUpdate({ sqlOverride });
-            return;
-        }
-
-        await saveOrUpdate();
-    }, [querySentence, syncQuerySentenceToContext, syncSqlTabsContext, erdData.showAiSuggestions, aiDiff, saveOrUpdate]);
+    const { hasPendingDataDraft, setHasPendingDataDraft, registerDataGridSave, saveWorkspace } = useSqlWorkspaceSave({
+        lifetime: dataGridAccessKey,
+        save: saveOrUpdate,
+        revealData: () => setViewMode('data'),
+        flushContext,
+        syncQuery: () => syncQuerySentenceToContext(querySentence),
+        syncTabs: syncSqlTabsContext,
+        syncExplorer: syncSqlExplorerContext,
+        finalizeReview: erdData.showAiSuggestions ? aiDiff?.acceptAllRemainAndFinalize : undefined,
+        getSql: () => sqlTabs.getSampleDataContext().sql,
+    });
+    useUnsavedChangesWarning(erdData.hasUnsavedChanges || hasPendingDataDraft, canSave);
 
     // Handle Create New File Dialog selections
     const handleSelectSample = () => {
@@ -401,13 +435,9 @@ export default function EditorPage() {
         setSqlImportRequestVersion((version) => version + 1);
     };
 
-    // Data/query view executor — only runs when a table-backed view is active
+    // Materialize lazily, then reuse unchanged rows across workbench switches.
     const isTableBackedView = viewMode === 'data' || viewMode === 'query';
-    const dataViewResult = useMemo(() => {
-        if (!isTableBackedView) return null;
-        const executor = createSqlExecutor();
-        return executor.execute(aiWorkingWorkspace.sql);
-    }, [aiWorkingWorkspace.sql, isTableBackedView]);
+    const dataViewResult = useSqlDataExecution({ sql: aiWorkingWorkspace.sql, documentKey: workspaceKey, enabled: isTableBackedView });
 
     useEffect(() => {
         setQueryExecutionState({ ...EMPTY_QUERY_EXECUTION_STATE, schemaKey: querySchemaKey });
@@ -427,14 +457,22 @@ export default function EditorPage() {
 
     const dataContent = useMemo(() => {
         if (!dataViewResult) return null;
-        return <TableViewer key={index} tables={new Map(dataViewResult.tables)} types={new Map(dataViewResult.types)} executionLog={dataViewResult.log}
+        return <TableViewer key={workspaceKey} tables={new Map(dataViewResult.tables)} types={new Map(dataViewResult.types)} executionLog={dataViewResult.log}
+            selectedTableName={selectedDataTable} onSelectTable={selectDataTable}
+            getSqlDefinition={getDataSqlDefinition} onGoToSqlDefinition={handleGoToDataSqlDefinition}
+            sqlDefinitionDisabledReason={sqlDefinitionDisabledReason}
             getSampleDataContext={sqlTabs.getSampleDataContext} onInsertSampleData={sqlTabs.insertSampleDataTab}
+            onDataGridEdit={sqlTabs.applyDataGridEdit} onUndoDataGridEdit={sqlTabs.undoDataGridEdit} onRedoDataGridEdit={sqlTabs.redoDataGridEdit}
+            canUndoDataGridEdit={sqlTabs.canUndoDataGridEdit} canRedoDataGridEdit={sqlTabs.canRedoDataGridEdit}
+            dataGridDisabledReason={erdData.currentlyProcessingAi || erdData.showAiSuggestions ? 'Finish the AI review before editing data.' : ''}
+            registerDataGridSave={registerDataGridSave} onDataGridPendingChange={setHasPendingDataDraft}
             sampleDataDisabledReason={erdData.currentlyProcessingAi || erdData.showAiSuggestions ? 'Finish the AI review before generating sample data.' : ''} />;
-    }, [dataViewResult, index, sqlTabs.getSampleDataContext, sqlTabs.insertSampleDataTab, erdData.currentlyProcessingAi, erdData.showAiSuggestions]);
+    }, [dataViewResult, workspaceKey, selectedDataTable, selectDataTable, getDataSqlDefinition, handleGoToDataSqlDefinition, sqlDefinitionDisabledReason, sqlTabs.getSampleDataContext, sqlTabs.insertSampleDataTab, sqlTabs.applyDataGridEdit, sqlTabs.undoDataGridEdit, sqlTabs.redoDataGridEdit, sqlTabs.canUndoDataGridEdit, sqlTabs.canRedoDataGridEdit, erdData.currentlyProcessingAi, erdData.showAiSuggestions, registerDataGridSave, setHasPendingDataDraft]);
 
     const queryContent = useMemo(
         () => (
             <QueryViewer
+                documentKey={workspaceKey}
                 querySentence={querySentence}
                 onQuerySentenceChange={handleQuerySentenceChange}
                 tables={dataViewResult?.tables}
@@ -443,7 +481,7 @@ export default function EditorPage() {
                 onExecuteQuery={setQueryExecutionState}
             />
         ),
-        [querySentence, handleQuerySentenceChange, dataViewResult?.tables, queryExecutionState, querySchemaKey],
+        [workspaceKey, querySentence, handleQuerySentenceChange, dataViewResult?.tables, queryExecutionState, querySchemaKey],
     );
 
     // Re-render canvas when switching back to ERD view
@@ -459,13 +497,15 @@ export default function EditorPage() {
 
             <div className={`sql-editor-container ${splitter.containerClassName}`} role="application" aria-label="SQL to ERD Editor">
                 <SqlPanel
+                    sqlExplorer={sqlExplorer}
                     splitter={splitter}
-                    erdData={erdData}
+                    erdData={{ ...erdData, hasUnsavedChanges: erdData.hasUnsavedChanges || hasPendingDataDraft }}
                     aiDiff={aiDiff}
                     sqlTabs={sqlTabs}
-                    saveOrUpdate={handleSaveOrUpdate}
+                    saveOrUpdate={saveWorkspace}
                     isSaving={isSaving}
                     activeFileId={index}
+                    editorDocumentKey={workspaceDocumentKey}
                     aiReviewViewStateCaptureRef={aiReviewViewStateCaptureRef}
                     schemaQuality={erdRendering.schemaQuality}
                     sqlImportRequestVersion={sqlImportRequestVersion}
@@ -474,11 +514,13 @@ export default function EditorPage() {
                 <Splitter onMouseDown={splitter.handleSplitterMouseDown} toggleButtonText={splitter.toggleButtonText} toggleButtonTitle={splitter.toggleButtonTitle} onToggleClick={splitter.toggleCollapse} splitterRef={splitter.splitterRef} />
 
                 <ErdPanel
+                    workspaceKey={workspaceKey}
+                    readOnly={erdData.isLoading || !canSave || erdData.currentlyProcessingAi || erdData.showAiSuggestions}
                     splitter={splitter}
                     erdRendering={erdRendering}
                     toggleTheme={toggleTheme}
                     viewMode={viewMode}
-                    onViewModeChange={handleViewModeChange}
+                    onViewModeChange={setViewMode}
                     showTableOwnerLabels={erdRendering.showTableOwnerLabels}
                     onShowTableOwnerLabelsChange={erdRendering.setShowTableOwnerLabels}
                     dataContent={dataContent}

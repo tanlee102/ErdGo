@@ -18,7 +18,8 @@ function textPosition(value, offset) {
 export default function CodeEditor({ value = '', onChange, onMount, options = {}, height = '100%', width = '100%', ...editorProps }) {
     const [Editor, setEditor] = useState(() => getLoadedCodeEditor());
     const [ready, setReady] = useState(false);
-    const [notice, setNotice] = useState(null);
+    // These phase IDs control recovery; only the rendered copy is translated.
+    const [editorPhase, setEditorPhase] = useState(null);
     const [attempt, setAttempt] = useState(0);
     const [composing, setComposing] = useState(false);
     const fallbackRef = useRef(null);
@@ -48,14 +49,14 @@ export default function CodeEditor({ value = '', onChange, onMount, options = {}
     useEffect(() => {
         let active = true;
         readyRef.current = false;
-        setNotice(null);
+        setEditorPhase(null);
         const showProgress = window.setTimeout(() => {
-            if (!readyRef.current) setNotice('preparing');
+            if (!readyRef.current) setEditorPhase('preparing');
         }, 150);
         // A failed or stalled enhancement never hides the source or blocks work.
         // Late success may still upgrade this same attempt without a page reload.
         const deadline = window.setTimeout(() => {
-            if (!readyRef.current) setNotice('recover');
+            if (!readyRef.current) setEditorPhase('recover');
         }, 8000);
         loadCodeEditor().then(editor => {
             if (active) setEditor(() => editor);
@@ -63,7 +64,7 @@ export default function CodeEditor({ value = '', onChange, onMount, options = {}
             if (!active) return;
             window.clearTimeout(showProgress);
             window.clearTimeout(deadline);
-            setNotice('recover');
+            setEditorPhase('recover');
         });
         return () => {
             active = false;
@@ -104,7 +105,7 @@ export default function CodeEditor({ value = '', onChange, onMount, options = {}
             modelListenerRef.current = null;
             readyRef.current = true;
             setReady(true);
-            setNotice(null);
+            setEditorPhase(null);
         };
         modelListenerRef.current?.dispose?.();
         modelListenerRef.current = editor.onDidChangeModel?.(finish);
@@ -119,7 +120,7 @@ export default function CodeEditor({ value = '', onChange, onMount, options = {}
         readyRef.current = false;
         setReady(false);
         setEditor(null);
-        setNotice('recover');
+        setEditorPhase('recover');
     };
     const retry = () => {
         focusOnReadyRef.current = false;
@@ -168,10 +169,10 @@ export default function CodeEditor({ value = '', onChange, onMount, options = {}
                         onCompositionStart={() => setComposing(true)}
                         onCompositionEnd={() => setComposing(false)}
                     />
-                    {notice && (
+                    {editorPhase && (
                         <div className="code-editor-status" role="status">
-                            <span>{notice === 'recover' ? 'Editor tools aren’t ready. You can keep editing.' : 'Preparing editor…'}</span>
-                            {notice === 'recover' && <button type="button" onClick={retry}>Retry</button>}
+                            <span>{editorPhase === 'recover' ? 'Editor tools aren’t ready. You can keep editing.' : 'Preparing editor…'}</span>
+                            {editorPhase === 'recover' && <button type="button" onClick={retry}>Retry</button>}
                         </div>
                     )}
                 </>

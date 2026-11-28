@@ -18,6 +18,9 @@ export default function useModalFocus(dialogRef, active, onClose) {
         });
         (dialog.querySelector('[data-modal-autofocus="true"]') || controls()[0] || dialog).focus();
         const handleKeyDown = event => {
+            // Candidate selection belongs to the input method, even before a
+            // nested field can stop this capture-phase listener.
+            if (event.isComposing || event.keyCode === 229) return;
             // Nested confirmation/export dialogs own their keyboard interaction.
             const focusedModal = document.activeElement?.closest('dialog[open], [role="dialog"][aria-modal="true"]');
             if (focusedModal && focusedModal !== dialog) return;

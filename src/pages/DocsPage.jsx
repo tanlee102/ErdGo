@@ -8,9 +8,10 @@ const guides = [
         'Start with the sample, a blank schema, or imported SQL files. Each file becomes a tab; enabled tabs run in their displayed order.',
         'Use Add Table, or select a table on the canvas to edit its name and columns. Review destructive changes before applying them. SQL remains the source of truth.',
         'Drag tables to arrange them, reconnect supported foreign keys, or use automatic layout. Review inferred relationships and schema quality in ERD health.',
-        'Switch to Data to replay supported schema and sample-data statements. Query runs supported read-only SELECT statements against that in-memory data.',
+        'Switch to Data to replay your SQL, edit rows, or map CSV and Excel rows into an existing table. Query runs supported read-only SELECT statements against that in-memory data.',
         'Group tables visually with Table groups. Groups store presentation data and do not change SQL.',
         'Generate sample INSERT statements from Data View, review the preview, and add them as a new SQL tab.',
+        'Organize SQL tabs in Explorer. Use Export SQL to download individual files or a ZIP of selected files and folders.',
         'Save the document locally, or export PNG, SVG, or PDF from the diagram toolbar. Save includes SQL tabs, layout, colors, and Query text.',
     ], note: 'The browser SQL engines implement a supported subset of each dialect. They do not connect to a database server; check execution diagnostics for unsupported statements.' },
 
